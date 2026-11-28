@@ -1,40 +1,19 @@
-# the Hackage side of %cargo_license_online and friends, for Haskell
-# packages built with cabal or stack. install to %{_rpmmacrodir}.
-#
-# tavro reads the build plan cabal writes to dist-newstyle/cache/plan.json,
-# so these go after %build, or after `cabal build --dry-run`. only the
-# packages linked into the project's executables count: build tools, setup
-# scripts and test suites are left out, like cargo's
-# --edges no-build,no-dev. -c NAME looks at one component, like exe:foo,
-# instead of every executable.
-#
-# what's reported is each package's declared license. tavro also reads the
-# license files the packages install and warns on stderr when one says
-# something else, or goes by the text when the declared license isn't SPDX.
+# license macros for Haskell packages, like %%cargo_license_online. use them after %%build
 
 %__tavro /usr/bin/tavro
 
-# cabal_license_online: print the license of every Hackage package linked
-# into the project, as "BSD-3-Clause: aeson-2.3.3.0"
 %cabal_license_online(c:) %{shrink:
     %{__tavro} --cabal %{-c:--component %{-c*}} .
 }
 
-# cabal_license_summary_online: print each license once, as
-# "# BSD-3-Clause", like cargo_license_summary_online
 %cabal_license_summary_online(c:) %{shrink:
     %{__tavro} --cabal --summary %{-c:--component %{-c*}} .
 }
 
-# cabal_license_preamble_online: print the licenses joined with AND, to
-# paste into License:, like cargo_license_preamble_online
 %cabal_license_preamble_online(c:) %{shrink:
     %{__tavro} --cabal --preamble %{-c:--component %{-c*}} .
 }
 
-# the same for stack projects, from stack ls dependencies. stack lists
-# packages, not components, so there's no -c. -t counts the project's
-# test suites too
 %stack_license_online(t) %{shrink:
     %{__tavro} --stack %{-t:--test} .
 }
