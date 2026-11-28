@@ -207,10 +207,10 @@ findToolchain extraDbs plan = do
       home <- getHomeDirectory
       cache <- lookupEnv "XDG_CACHE_HOME"
       let repo d = d </> "hackage.haskell.org" </> "01-index.tar"
-      pure $
-        map repo $
-          catMaybes [T.unpack . T.strip <$> fromCabal, (</> "packages") <$> cabalDir]
-            <> [home </> ".cabal" </> "packages", fromMaybe (home </> ".cache") cache </> "cabal" </> "packages"]
+      pure
+        $ map repo
+        $ catMaybes [T.unpack . T.strip <$> fromCabal, (</> "packages") <$> cabalDir]
+          <> [home </> ".cabal" </> "packages", fromMaybe (home </> ".cache") cache </> "cabal" </> "packages"]
     storeDirs = do
       fromCabal <- run "cabal" ["path", "--store-dir"]
       cabalDir <- lookupEnv "CABAL_DIR"
