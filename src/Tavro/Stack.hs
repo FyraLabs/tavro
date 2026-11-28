@@ -84,7 +84,7 @@ data Installed = Installed
   }
 
 -- | the packages linked into the project's packages: the project packages
--- and what their libraries, executables and (with stack's --test) test
+-- and what their libraries, executables, and (with stack's --test) test
 -- suites need, then down through each library's own dependencies
 stackPackages :: [FilePath] -> [StackDep] -> IO [Package]
 stackPackages dbs deps = do

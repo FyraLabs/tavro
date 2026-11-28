@@ -88,8 +88,8 @@ optsP = do
   stack <- switch (long "stack" <> help "the same for a stack project, from stack ls dependencies")
   submodules <- switch (long "submodules" <> help "list the licenses of a git checkout's submodules, nested ones too, from the license files at each one's top. FILE is the checkout, . by default, and its submodules need to be checked out, like with git submodule update --init --recursive")
   coFormat <-
-    flag' Summary (long "summary" <> help "with --cabal, --stack or --submodules, only the licenses, one per line, like %cargo_license_summary_online")
-      <|> flag' Preamble (long "preamble" <> help "with --cabal, --stack or --submodules, the licenses joined with AND for a spec's License:, like %cargo_license_preamble_online")
+    flag' Summary (long "summary" <> help "with --cabal, --stack, or --submodules, only the licenses, one per line, like %cargo_license_summary_online")
+      <|> flag' Preamble (long "preamble" <> help "with --cabal, --stack, or --submodules, the licenses joined with AND for a spec's License:, like %cargo_license_preamble_online")
       <|> pure PerPackage
   coComponents <- many (strOption (long "component" <> short 'c' <> metavar "NAME" <> help "with --cabal, look at this component, like exe:tavro, instead of every executable. repeatable"))
   coPackageDbs <- many (strOption (long "package-db" <> metavar "DIR" <> help "with --cabal or --stack, also look for installed packages here first"))
@@ -184,7 +184,7 @@ main = do
         Submodules _ -> True
         _ -> False
   when (isNothing tool && not isSubmodules && coFormat /= PerPackage) $
-    usageError "--summary and --preamble go with --cabal, --stack or --submodules"
+    usageError "--summary and --preamble go with --cabal, --stack, or --submodules"
   when (isNothing tool && (not (null coComponents) || not (null coPackageDbs))) $
     usageError "--component and --package-db go with --cabal or --stack"
   when (not isStack && (not (null coStackArgs) || coTests)) $

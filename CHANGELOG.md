@@ -15,8 +15,7 @@ first release.
   into its executables, from its build plan, with `--summary` and
   `--preamble` shaped like Terra's `%cargo_license_summary_online` and
   `%cargo_license_preamble_online`. license files are checked against the
-  declared licenses. `rpm/macros.tavro` has `%cabal_license_online` and
-  friends
+  declared licenses
 - `--stack` does the same for stack projects, from `stack ls dependencies`,
   following installed libraries through the package databases
 - `--submodules` lists the licenses of a git checkout's submodules, nested

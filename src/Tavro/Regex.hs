@@ -3,7 +3,7 @@
 -- they're written for java.util.regex, and Spdx-Java-Library compiles them
 -- with CASE_INSENSITIVE and DOTALL. what the license list actually uses is a
 -- small subset: literals, @.@, classes, @\\s@ and friends, groups,
--- alternation and counted repeats like @.{0,5000}@. anything else is a
+-- alternation, and counted repeats like @.{0,5000}@. anything else is a
 -- compile error, and the caller falls back to the var's original text.
 --
 -- matching doesn't return one match. it returns every position a match

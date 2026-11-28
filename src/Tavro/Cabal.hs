@@ -203,12 +203,13 @@ findToolchain extraDbs plan = do
   where
     indexCandidates = do
       fromCabal <- run "cabal" ["path", "--remote-repo-cache"]
+      cabalDir <- lookupEnv "CABAL_DIR"
       home <- getHomeDirectory
       cache <- lookupEnv "XDG_CACHE_HOME"
       let repo d = d </> "hackage.haskell.org" </> "01-index.tar"
       pure $
         map repo $
-          catMaybes [T.unpack . T.strip <$> fromCabal]
+          catMaybes [T.unpack . T.strip <$> fromCabal, (</> "packages") <$> cabalDir]
             <> [home </> ".cabal" </> "packages", fromMaybe (home </> ".cache") cache </> "cabal" </> "packages"]
     storeDirs = do
       fromCabal <- run "cabal" ["path", "--store-dir"]
@@ -385,7 +386,7 @@ readText :: FilePath -> IO Text
 readText path = TE.decodeUtf8With lenientDecode <$> BS.readFile path
 
 -- | Cabal's pre-SPDX license names, as Cabal itself converts them.
--- PublicDomain, AllRightsReserved, OtherLicense and an unversioned GPL have
+-- PublicDomain, AllRightsReserved, OtherLicense, and an unversioned GPL have
 -- no SPDX id, so they're Nothing
 legacyLicense :: Text -> Maybe Text
 legacyLicense = \case

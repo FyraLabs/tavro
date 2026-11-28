@@ -4,7 +4,7 @@
 -- two steps:
 --
 -- * 'prepare' rewrites the text one character for one, so offsets into the
---   result are offsets into the original. it unifies quotes, dashes and odd
+--   result are offsets into the original. it unifies quotes, dashes, and odd
 --   spaces (B.4, B.6) and blanks out comment markers at the start and end of
 --   lines (B.7) and separator lines like @-----@.
 --
