@@ -11,9 +11,9 @@ import Control.Exception (IOException, evaluate, try)
 import Control.Monad (forM, forM_, replicateM_, unless, when)
 import Data.ByteString qualified as BS
 import Data.ByteString.Lazy qualified as LBS
-import Data.List (isPrefixOf, sort)
+import Data.List (isPrefixOf, sort, stripPrefix)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (catMaybes, isNothing)
+import Data.Maybe (catMaybes, fromMaybe, isNothing)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
@@ -26,7 +26,7 @@ import Options.Applicative
 import Paths_tavro (version)
 import System.Directory (doesDirectoryExist, listDirectory, pathIsSymbolicLink)
 import System.Exit (ExitCode (..), exitWith)
-import System.FilePath ((</>))
+import System.FilePath (addTrailingPathSeparator, (</>))
 import System.IO (hIsTerminalDevice, hPutStrLn, hSetEncoding, stderr, stdin, stdout)
 import Tavro.Cabal
 import Tavro.Identify
@@ -34,6 +34,7 @@ import Tavro.LicenseList
 import Tavro.Match (matcherWarnings)
 import Tavro.Report
 import Tavro.Stack
+import Tavro.Submodules
 
 exitNoMatch, exitUsage :: ExitCode
 exitNoMatch = ExitFailure 1
@@ -44,6 +45,7 @@ data Action
   | Explain Text [FilePath]
   | List
   | Project Tool FilePath
+  | Submodules FilePath
 
 data Tool = CabalTool | StackTool
 
@@ -84,9 +86,10 @@ optsP = do
   list <- switch (long "list" <> help "list the license and exception ids that can be matched")
   cabal <- switch (long "cabal" <> help "list the licenses of the Hackage packages linked into a cabal project's executables, like %cargo_license_online does for crates. FILE is the project directory, . by default, and it needs a build plan, from cabal build or cabal build --dry-run")
   stack <- switch (long "stack" <> help "the same for a stack project, from stack ls dependencies")
+  submodules <- switch (long "submodules" <> help "list the licenses of a git checkout's submodules, nested ones too, from the license files at each one's top. FILE is the checkout, . by default, and its submodules need to be checked out, like with git submodule update --init --recursive")
   coFormat <-
-    flag' Summary (long "summary" <> help "with --cabal or --stack, only the licenses, one per line, like %cargo_license_summary_online")
-      <|> flag' Preamble (long "preamble" <> help "with --cabal or --stack, the licenses joined with AND for a spec's License:, like %cargo_license_preamble_online")
+    flag' Summary (long "summary" <> help "with --cabal, --stack or --submodules, only the licenses, one per line, like %cargo_license_summary_online")
+      <|> flag' Preamble (long "preamble" <> help "with --cabal, --stack or --submodules, the licenses joined with AND for a spec's License:, like %cargo_license_preamble_online")
       <|> pure PerPackage
   coComponents <- many (strOption (long "component" <> short 'c' <> metavar "NAME" <> help "with --cabal, look at this component, like exe:tavro, instead of every executable. repeatable"))
   coPackageDbs <- many (strOption (long "package-db" <> metavar "DIR" <> help "with --cabal or --stack, also look for installed packages here first"))
@@ -95,10 +98,11 @@ optsP = do
   coBuilddir <- strOption (long "builddir" <> metavar "DIR" <> value "dist-newstyle" <> showDefault <> help "with --cabal, the project's build directory")
   explainId <- optional (strOption (long "explain" <> metavar "ID" <> help "say where each FILE stops matching license ID"))
   files <- many (strArgument (metavar "FILE..." <> help "files or directories to identify, - for stdin (the default)"))
-  pure Opts {optAction = pickAction list cabal stack explainId files, optCabal = CabalOpts {..}, ..}
+  pure Opts {optAction = pickAction list cabal stack submodules explainId files, optCabal = CabalOpts {..}, ..}
   where
-    pickAction list cabal stack explainId files
+    pickAction list cabal stack submodules explainId files
       | list = List
+      | submodules = Submodules (projectDir files)
       | cabal = Project CabalTool (projectDir files)
       | stack = Project StackTool (projectDir files)
       | otherwise = maybe (Identify files) (`Explain` files) explainId
@@ -176,8 +180,13 @@ main = do
       isStack = case tool of
         Just StackTool -> True
         _ -> False
-  when (isNothing tool && (coFormat /= PerPackage || not (null coComponents) || not (null coPackageDbs))) $
-    usageError "--summary, --preamble, --component and --package-db go with --cabal or --stack"
+      isSubmodules = case optAction of
+        Submodules _ -> True
+        _ -> False
+  when (isNothing tool && not isSubmodules && coFormat /= PerPackage) $
+    usageError "--summary and --preamble go with --cabal, --stack or --submodules"
+  when (isNothing tool && (not (null coComponents) || not (null coPackageDbs))) $
+    usageError "--component and --package-db go with --cabal or --stack"
   when (not isStack && (not (null coStackArgs) || coTests)) $
     usageError "--stack-option and --test go with --stack"
   when (isStack && not (null coComponents)) $
@@ -230,6 +239,7 @@ main = do
           (\(path, x) -> TIO.putStrLn (T.pack path <> ": " <> describe lid x))
       finish (any ((/= Matches) . snd) verdicts, failed)
     Project t dir -> projectLicenses t opts ll optFormat optCabal dir
+    Submodules dir -> submoduleLicenses opts ll optFormat coFormat dir
   where
     finish (anyUnmatched, failed)
       | failed = exitWith exitUsage
@@ -290,18 +300,41 @@ projectLicenses tool opts ll fmt CabalOpts {..} dir = do
   licenses <- gatherLicenses toolchain packages
   let known = Set.fromList (map eId (llEntries ll))
   judged <- forM licenses $ \pl -> do
-    identified <- forM (plFiles pl) $ \f -> do
-      r <- readInput (Input f FoundInDirectory)
-      pure $ case r of
-        Contents txt -> Just (f, indistinguishableIds (identify opts ll txt))
-        _ -> Nothing
-    let v = judge known pl (catMaybes identified)
+    identified <- identifyLicenseFiles opts ll (plFiles pl)
+    let v = judge known pl identified
     forM_ (vNotes v) $ \note ->
       hPutStrLn stderr ("tavro: " <> T.unpack (pName (vPackage v) <> "-" <> pVersion (vPackage v) <> ": " <> note))
     pure (v, plDeclared pl, plFiles pl)
   case fmt of
     Json -> LBS.putStr (renderCabalJson (llVersion ll) judged)
     Text -> TIO.putStr (renderCabal coFormat [v | (v, _, _) <- judged])
+
+submoduleLicenses :: Options -> LicenseList -> Format -> CabalFormat -> FilePath -> IO ()
+submoduleLicenses opts ll fmt cfmt dir = do
+  (subs, missing) <- listSubmodules dir >>= either usageError pure
+  forM_ missing $ \path ->
+    hPutStrLn stderr ("tavro: " <> path <> " isn't checked out, so it's left out. run git submodule update --init --recursive")
+  when (null subs && null missing) $
+    hPutStrLn stderr ("tavro: " <> dir <> " has no submodules")
+  judged <- forM subs $ \sub -> do
+    files <- submoduleLicenseFiles (dir </> sPath sub)
+    identified <- identifyLicenseFiles opts ll files
+    let v = judgeSubmodule sub identified
+    forM_ (vNotes v) $ \note ->
+      hPutStrLn stderr ("tavro: " <> sPath sub <> ": " <> T.unpack note)
+    pure (v, map (makeRelativeTo dir) files)
+  case fmt of
+    Json -> LBS.putStr (renderSubmodulesJson (llVersion ll) judged missing)
+    Text -> unless (null judged) $ TIO.putStr (renderSubmodules cfmt (map fst judged))
+  where
+    makeRelativeTo base path = fromMaybe path (stripPrefix (addTrailingPathSeparator base) path)
+
+identifyLicenseFiles :: Options -> LicenseList -> [FilePath] -> IO [(FilePath, [[Text]])]
+identifyLicenseFiles opts ll files = fmap catMaybes . forM files $ \f -> do
+  r <- readInput (Input f FoundInDirectory)
+  pure $ case r of
+    Contents txt -> Just (f, indistinguishableIds (identify opts ll txt))
+    _ -> Nothing
   where
     indistinguishableIds hits = Map.elems (Map.fromListWith (flip (<>)) [((hHow h, hSpan h), [eId (hEntry h)]) | h <- hits])
 

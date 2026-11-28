@@ -19,3 +19,5 @@ first release.
   friends
 - `--stack` does the same for stack projects, from `stack ls dependencies`,
   following installed libraries through the package databases
+- `--submodules` lists the licenses of a git checkout's submodules, nested
+  ones too, from the license files at each one's top

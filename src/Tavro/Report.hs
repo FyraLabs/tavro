@@ -7,6 +7,8 @@ module Tavro.Report
     CabalFormat (..),
     renderCabal,
     renderCabalJson,
+    renderSubmodules,
+    renderSubmodulesJson,
   )
 where
 
@@ -87,15 +89,20 @@ data CabalFormat
   deriving stock (Eq, Show)
 
 renderCabal :: CabalFormat -> [Verdict] -> Text
-renderCabal fmt vs = case fmt of
-  PerPackage -> T.unlines (nubOrd (sort [vExpression v <> ": " <> package v | v <- vs]))
+renderCabal = renderVerdicts (\p -> pName p <> "-" <> pVersion p)
+
+renderSubmodules :: CabalFormat -> [Verdict] -> Text
+renderSubmodules = renderVerdicts pName
+
+renderVerdicts :: (Package -> Text) -> CabalFormat -> [Verdict] -> Text
+renderVerdicts label fmt vs = case fmt of
+  PerPackage -> T.unlines (nubOrd (sort [vExpression v <> ": " <> label (vPackage v) | v <- vs]))
   Summary -> T.unlines (map ("# " <>) expressions)
   -- an expression with operators in it goes in brackets, so AND binds
   -- the way it reads
   Preamble -> T.intercalate " AND " (map bracket expressions) <> "\n"
   where
     expressions = nubOrd (sort (map vExpression vs))
-    package v = pName (vPackage v) <> "-" <> pVersion (vPackage v)
     bracket e = if T.any (== ' ') e then "(" <> e <> ")" else e
 
 renderCabalJson :: Text -> [(Verdict, Maybe Text, [FilePath])] -> LBS.ByteString
@@ -115,6 +122,26 @@ renderCabalJson version vs =
                    ]
                | (v, declared, files) <- vs
                ]
+        ]
+    )
+    <> "\n"
+
+renderSubmodulesJson :: Text -> [(Verdict, [FilePath])] -> [FilePath] -> LBS.ByteString
+renderSubmodulesJson version vs missing =
+  encode
+    ( object
+        [ "license_list_version" .= version,
+          "submodules"
+            .= [ object
+                   [ "path" .= pName (vPackage v),
+                     "commit" .= pVersion (vPackage v),
+                     "license" .= vExpression v,
+                     "license_files" .= files,
+                     "notes" .= vNotes v
+                   ]
+               | (v, files) <- vs
+               ],
+          "not_checked_out" .= missing
         ]
     )
     <> "\n"

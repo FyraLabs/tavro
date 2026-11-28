@@ -84,6 +84,27 @@ old names, and `GPL-3.0-or-later AND CC-BY-3.0` into
 the Hackage index here too. stack lists packages, not components, so
 `--component` is cabal only.
 
+## git submodules
+
+`--submodules` lists the licenses of a git checkout's submodules, nested
+ones included, for packages that bundle their submodules as extra sources.
+each submodule's license comes from the license files at its top, and the
+files in a [REUSE](https://reuse.software) `LICENSES/` directory there.
+`--summary`, `--preamble` and `--json` work as they do for `--cabal`.
+
+```sh
+git submodule update --init --recursive
+tavro --submodules                # MIT: vendor/foo, one line per submodule
+tavro --submodules --preamble     # Apache-2.0 AND ISC AND MIT, for License:
+```
+
+the submodules need to be checked out. ones that aren't are left out, with
+a note on stderr. there's no declared license to go by, so a submodule with
+`LICENSE-MIT` and `LICENSE-APACHE` comes out as `Apache-2.0 AND MIT`, with a
+note that a dual-licensed project means `OR`. a submodule with no license
+file, or one whose text reads the same as more than one license, is
+`NOASSERTION`.
+
 ### rpm macros
 
 `rpm/macros.tavro` has `%cabal_license_online`,

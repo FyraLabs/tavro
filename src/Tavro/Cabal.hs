@@ -26,6 +26,7 @@ module Tavro.Cabal
     judge,
     legacyLicense,
     isLicenseFile,
+    licenseFilesIn,
     confFields,
     ghcDocDirsNear,
   )

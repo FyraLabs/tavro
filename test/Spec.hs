@@ -19,6 +19,7 @@ import Tavro.LicenseList
 import Tavro.Match
 import Tavro.Regex qualified as Re
 import Tavro.Stack
+import Tavro.Submodules
 import Tavro.Template
 import Tavro.Text
 import Test.Hspec
@@ -214,6 +215,36 @@ main = hspec $ do
       vExpression (judged (Just "BSD3") []) `shouldBe` "BSD-3-Clause"
     it "won't pick between texts that read the same" $
       vExpression (judged (Just "OtherLicense") [("COPYING", [["GPL-2.0-only", "GPL-2.0-or-later"]])]) `shouldBe` "OtherLicense"
+
+  describe "Submodules" $ do
+    it "parses git submodule status, nested and not checked out ones too" $
+      parseSubmoduleStatus
+        ( T.unlines
+            [ " 1111 vendor/a (v1.0)",
+              "+2222 vendor/a/deps/b c (heads/main)",
+              "-3333 vendor/missing",
+              " 4444 vendor/undescribed"
+            ]
+        )
+        `shouldBe` ( [ Submodule "vendor/a" "1111",
+                       Submodule "vendor/a/deps/b c" "2222",
+                       Submodule "vendor/undescribed" "4444"
+                     ],
+                     ["vendor/missing"]
+                   )
+    let sub = Submodule "vendor/a" "1111"
+    it "takes the license from the license file" $
+      vExpression (judgeSubmodule sub [("LICENSE", [["MIT"]])]) `shouldBe` "MIT"
+    it "joins several license files with AND, and notes it might be OR" $ do
+      let v = judgeSubmodule sub [("LICENSE-MIT", [["MIT"]]), ("LICENSE-APACHE", [["Apache-2.0"]])]
+      vExpression v `shouldBe` "Apache-2.0 AND MIT"
+      vNotes v `shouldSatisfy` (not . null)
+    it "doesn't guess between licenses the text can't tell apart" $
+      vExpression (judgeSubmodule sub [("COPYING", [["GPL-2.0-only", "GPL-2.0-or-later"]])]) `shouldBe` "NOASSERTION"
+    it "says when there's no license file" $ do
+      let v = judgeSubmodule sub []
+      vExpression v `shouldBe` "NOASSERTION"
+      vNotes v `shouldSatisfy` (not . null)
 
   describe "Stack" $ do
     let deps =
