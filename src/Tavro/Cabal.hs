@@ -44,14 +44,13 @@ import Data.Maybe (catMaybes, fromMaybe, listToMaybe, mapMaybe)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
-import Data.Text.Encoding qualified as TE
-import Data.Text.Encoding.Error (lenientDecode)
 import System.Directory (doesDirectoryExist, doesFileExist, getHomeDirectory, listDirectory, makeAbsolute)
 import System.Environment (lookupEnv)
 import System.Exit (ExitCode (..))
 import System.FilePath (takeDirectory, takeExtension, takeFileName, (</>))
 import System.Process (readProcessWithExitCode)
 import Tavro.Spdx (Declared (..), FromText (..), Ids, describeGroups, expressionIds, fromFiles, readDeclared)
+import Tavro.Text (decodeLenient)
 
 -- | one unit of the install plan: a component of a package, or a whole
 -- package when cabal builds it in one go (build-type Custom)
@@ -318,13 +317,13 @@ indexLicenses index wanted = do
                 [n, v, file]
                   | file == n <> ".cabal",
                     (n, v) `Set.member` wanted,
-                    Just l <- licenseField (TE.decodeUtf8With lenientDecode (LBS.toStrict body)) ->
+                    Just l <- licenseField (decodeLenient (LBS.toStrict body)) ->
                       Map.insert (n, v) l acc
                 _ -> acc
            in go (LBS.drop (512 + padded) bytes) acc'
       where
         header = LBS.take 512 bytes
-        field off len = TE.decodeUtf8With lenientDecode (LBS.toStrict (LBS.takeWhile (/= 0) (LBS.take len (LBS.drop off header))))
+        field off len = decodeLenient (LBS.toStrict (LBS.takeWhile (/= 0) (LBS.take len (LBS.drop off header))))
     octal = LBS.foldl' (\n c -> if c >= 48 && c <= 55 then n * 8 + fromIntegral (c - 48) else n) 0
 
 -- | a package of the project: its .cabal file's license field, and the
@@ -387,7 +386,7 @@ startsWithSpace :: Text -> Bool
 startsWithSpace = maybe False (isSpace . fst) . T.uncons
 
 readText :: FilePath -> IO Text
-readText path = TE.decodeUtf8With lenientDecode <$> BS.readFile path
+readText path = decodeLenient <$> BS.readFile path
 
 data Verdict = Verdict
   { vPackage :: Package,

@@ -1,6 +1,6 @@
 module Main (main) where
 
-import Control.Monad (forM_)
+import Control.Monad (filterM, forM_)
 import Data.Aeson (eitherDecode)
 import Data.ByteString qualified as BS
 import Data.ByteString.Lazy.Char8 qualified as LBS8
@@ -8,7 +8,6 @@ import Data.IntSet qualified as IS
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
-import Data.Text.Encoding.Error (lenientDecode)
 import Data.Vector.Unboxed qualified as VU
 import System.Directory (createDirectoryIfMissing, doesFileExist, getTemporaryDirectory, removePathForcibly)
 import System.FilePath ((</>))
@@ -45,16 +44,16 @@ matches template t = case run Exactly (compileMatcher (parseTemplate (prepareTem
 ids :: [Hit] -> [Text]
 ids = map (eId . hEntry)
 
-fixture :: Entry -> FilePath
-fixture e = "test/fixtures/text" </> T.unpack (prefix <> eId e) <> ".txt"
+fixtures :: Entry -> [FilePath]
+fixtures e = ["test/fixtures/text" </> T.unpack (prefix <> eId e) <> ".txt" | prefix <- prefixes]
   where
-    prefix = if eDeprecated e then "deprecated_" else ""
+    prefixes = if eDeprecated e then ["deprecated_", ""] else [""]
 
 isInfixOf' :: String -> String -> Bool
 isInfixOf' needle = T.isInfixOf (T.pack needle) . T.pack
 
 readText :: FilePath -> IO Text
-readText path = TE.decodeUtf8With lenientDecode <$> BS.readFile path
+readText path = decodeLenient <$> BS.readFile path
 
 spdxIds :: Ids
 spdxIds = idsFromEntries (llEntries embedded)
@@ -173,6 +172,10 @@ main = hspec $ do
       mit <- readText "test/fixtures/text/MIT.txt"
       let rewrapped = T.replace "SOFTWARE IS" "SOFTWARE\nIS" mit
       ids (identify defaultOptions embedded ("\xFEFF" <> rewrapped)) `shouldBe` ["MIT"]
+    it "doesn't stretch a var over concatenated licenses" $ do
+      texts <- mapM (\f -> readText ("test/fixtures/text/" <> f <> ".txt")) ["X11", "Apache-2.0", "curl"]
+      let hits = identify defaultOptions embedded (T.intercalate "\n" texts)
+      map (\h -> (eId (hEntry h), hHow h)) hits `shouldBe` [("X11", Inside), ("Apache-2.0", Inside), ("curl", Inside)]
     it "finds nothing in text that isn't a license" $
       ids (identify defaultOptions embedded "hello, this is a readme\n") `shouldBe` []
 
@@ -308,16 +311,21 @@ main = hspec $ do
       ps <- withDb [] $ \db -> stackPackages [db] deps
       names ps `shouldBe` [("app", True), ("base", False), ("tasty", False), ("vector", False)]
 
+  describe "the required keys worked out at build time" $
+    it "are what compiling each template gives" $
+      forM_ (llEntries embedded) $ \e -> do
+        (eId e, eRequired e) `shouldBe` (eId e, matcherRequired (eMatcher e))
+        forM_ (eHeader e) $ \(required, m) -> (eId e, required) `shouldBe` (eId e, matcherRequired m)
+
   -- what Spdx-Java-Library's own tests check: each license's reference text
   -- from license-list-data matches the license's own template
   describe "every license matches its own text" $
     forM_ (llEntries embedded) $ \e ->
       it (T.unpack (eId e)) $ do
-        let path = fixture e
-        exists <- doesFileExist path
-        if not exists
-          then pendingWith ("no reference text at " <> path)
-          else do
+        found <- filterM doesFileExist (fixtures e)
+        case found of
+          [] -> expectationFailure ("no reference text at " <> unwords (fixtures e))
+          path : _ -> do
             txt <- readText path
             case explain e txt of
               Matches -> pure ()

@@ -18,6 +18,9 @@ module Tavro.Regex
     Ends,
     endsUpTo,
     anyEndIn,
+    lastEnd,
+    maxLength,
+    spansToEnd,
   )
 where
 
@@ -66,7 +69,10 @@ compileUncached src = case parseAlt (T.unpack src) of
 -- | every offset @e@ such that the regex matches @chars[s..e)@ for one of
 -- the starts @s@
 matchEnds :: Regex -> VU.Vector Char -> IntSet -> IntSet
-matchEnds (Regex n) chars starts = step chars starts n starts
+matchEnds re chars starts = fst (matchEndsAtEdge re chars starts)
+
+matchEndsAtEdge :: Regex -> VU.Vector Char -> IntSet -> (IntSet, Bool)
+matchEndsAtEdge (Regex n) chars starts = step chars starts n starts
 
 -- | where matches can end, as a set or, for the usual @.{m,n}@ and @.+@
 -- vars, one interval worked out without visiting it
@@ -78,14 +84,21 @@ data Ends
 -- | the ends of matches that start in @[from, to]@ and stay within the first
 -- @hi@ characters. ends past @hi@ can't change what's before it, so a var
 -- only looks as far as the template search does
-endsUpTo :: Int -> Regex -> VU.Vector Char -> Int -> Int -> Ends
+endsUpTo :: Int -> Regex -> VU.Vector Char -> Int -> Int -> (Ends, Bool)
 endsUpTo hi0 re@(Regex node) chars from to = case node of
   -- with DOTALL, . matches anything, so from a range of starts the ends are
   -- a range too
-  Repeat mn mx Any -> Span (from + mn) (maybe hi (min hi . (to +)) mx)
-  _ -> Points (matchEnds re (VU.take hi chars) (IS.fromDistinctAscList [from .. to]))
+  Repeat mn mx Any -> (Span (from + mn) (maybe hi (min hi . (to +)) mx), maybe False (\m -> to + m <= hi) mx)
+  _ ->
+    let (ends, atEdge) = matchEndsAtEdge re (VU.take hi chars) (IS.fromDistinctAscList [from .. to])
+     in (Points ends, not atEdge)
   where
     hi = min hi0 (VU.length chars)
+
+lastEnd :: Ends -> Int
+lastEnd = \case
+  Span _ hi -> hi
+  Points set -> maybe (-1) fst (IS.maxView set)
 
 -- | is there an end in @[a, b]@
 anyEndIn :: Ends -> Int -> Int -> Bool
@@ -93,27 +106,33 @@ anyEndIn ends a b = case ends of
   Span lo hi -> max a lo <= min b hi
   Points set -> maybe False (<= b) (IS.lookupGE a set)
 
-step :: VU.Vector Char -> IntSet -> Node -> IntSet -> IntSet
+step :: VU.Vector Char -> IntSet -> Node -> IntSet -> (IntSet, Bool)
 step chars lo node set
-  | IS.null set = set
+  | IS.null set = (set, False)
   | otherwise = case node of
-      One p -> IS.fromDistinctAscList [i + 1 | i <- IS.toAscList set, i < len, p (chars VU.! i)]
-      Any -> IS.fromDistinctAscList [i + 1 | i <- IS.toAscList set, i < len]
-      Start -> IS.intersection lo set
-      Assert b -> IS.filter (\i -> boundaryAt i == b) set
-      Alt ns -> IS.unions (map (\n -> step chars lo n set) ns)
-      Seq ns -> L.foldl' (flip (step chars lo)) set ns
+      One p -> (IS.fromDistinctAscList [i + 1 | i <- IS.toAscList set, i < len, p (chars VU.! i)], waitsAtEdge)
+      Any -> (IS.fromDistinctAscList [i + 1 | i <- IS.toAscList set, i < len], waitsAtEdge)
+      Start -> (IS.intersection lo set, False)
+      Assert b -> (IS.filter (\i -> boundaryAt i == b) set, False)
+      Alt ns ->
+        let rs = map (\n -> step chars lo n set) ns
+         in (IS.unions (map fst rs), any snd rs)
+      Seq ns -> L.foldl' (\(s, edge) n -> let (s', edge') = step chars lo n s in (s', edge || edge')) (set, False) ns
       Repeat mn mx (One p) -> runs (Just p) mn mx set
       Repeat mn mx Any -> runs Nothing mn mx set
       Repeat mn mx n -> repeatN mn mx n set
   where
     len = VU.length chars
+    waitsAtEdge = IS.member len set
     wordAt i = i >= 0 && i < len && isWord (chars VU.! i)
     boundaryAt i = if wordAt (i - 1) /= wordAt i then WordBoundary else NotWordBoundary
 
     -- a repeated single character: from each start the run of matching
     -- characters gives a whole interval of ends at once
-    runs p mn mx s = IS.fromDistinctAscList (concatMap expand (merge (intervals (IS.toAscList s) 0)))
+    runs p mn mx s =
+      ( IS.fromDistinctAscList (concatMap expand (merge (intervals (IS.toAscList s) 0))),
+        scan (IS.findMax s) >= len
+      )
       where
         intervals [] _ = []
         intervals (i : is) prevEnd =
@@ -133,15 +152,35 @@ step chars lo node set
     -- apply n at least mn times, then keep going while that reaches positions
     -- it hasn't yet. a position reached again later has less budget left, so
     -- anything it leads to was already found
-    repeatN mn mx n s0 = go (min mn 100000) s0
+    repeatN mn mx n s0 = go (min mn 100000) s0 False
       where
-        go 0 s = more mn s s
-        go k s = let s' = step chars lo n s in if IS.null s' then s' else go (k - 1 :: Int) s'
-        more k acc frontier
-          | IS.null frontier || maybe False (k >=) mx = acc
+        go 0 s edge = more mn s s edge
+        go k s edge =
+          let (s', edge') = step chars lo n s
+           in if IS.null s' then (s', edge || edge') else go (k - 1 :: Int) s' (edge || edge')
+        more k acc frontier edge
+          | IS.null frontier || maybe False (k >=) mx = (acc, edge)
           | otherwise =
-              let new = step chars lo n frontier `IS.difference` acc
-               in more (k + 1) (acc `IS.union` new) new
+              let (reached, edge') = step chars lo n frontier
+                  new = reached `IS.difference` acc
+               in more (k + 1) (acc `IS.union` new) new (edge || edge')
+
+spansToEnd :: Regex -> Bool
+spansToEnd (Regex node) = case node of
+  Repeat _ Nothing Any -> True
+  _ -> False
+
+maxLength :: Regex -> Maybe Int
+maxLength (Regex node) = go node
+  where
+    go = \case
+      One _ -> Just 1
+      Any -> Just 1
+      Start -> Just 0
+      Assert _ -> Just 0
+      Alt ns -> maximum <$> traverse go ns
+      Seq ns -> sum <$> traverse go ns
+      Repeat _ mx n -> (*) <$> mx <*> go n
 
 -- | drop the one-element sequences the parser builds, so endsUpTo can see
 -- a bare .{m,n}

@@ -24,6 +24,11 @@ README.md: NOASSERTION
 exit status is 0 if every file matched something, 1 if one didn't, and 2 if
 a file couldn't be read or the arguments were wrong
 
+in a directory, hidden files, symlinked directories, binary files, and
+files over 10 MiB get skipped (big ones with a note on stderr, since
+they're almost always generated code or data). name a file on the command
+line to check it anyway
+
 to work on it, `cabal run tavro -- <args>` and `cabal test` from a checkout
 
 ## Hackage packages
@@ -166,7 +171,11 @@ update the copy in `data/`, run `scripts/fetch-license-data.sh [TAG]`
   template into a small program and tries every path through it (keeping
   track of where it's been so it doesn't try anything twice), so a var
   whose next words also show up inside it can't send the match off the
-  rails
+  rails. the exception is a var that matches anything (`.+`): with at
+  least 3 words after it, it takes the first spot they line up like Java
+  does, and otherwise it can't run past a blank line. that way it can't
+  stretch over a whole file of concatenated licenses to the same words at
+  the end of the last one
 - some templates put an optional in the middle of a word
   (`license<<beginOptional>>s<<endOptional>>`) or leave out the space next
   to one (NTP-0's `name<<beginOptional>>s<<endOptional>>of`). Java handles

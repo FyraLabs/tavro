@@ -23,13 +23,18 @@ module Tavro.Text
     tokenize,
     tokenKeys,
     isSeparator,
+    decodeLenient,
   )
 where
 
-import Data.Char (isSpace)
-import Data.Map.Strict qualified as Map
+import Data.ByteString (ByteString)
+import Data.ByteString qualified as BS
+import Data.Char (isSpace, toLower)
+import Data.HashMap.Strict qualified as HM
+import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
+import Data.Text.Encoding qualified as TE
 
 data Token = Token
   { -- | what equivalence compares
@@ -39,6 +44,13 @@ data Token = Token
     tokEnd :: !Int
   }
   deriving stock (Eq, Show)
+
+decodeLenient :: ByteString -> Text
+decodeLenient bytes = case TE.decodeUtf8' bytes of
+  Right t -> t
+  Left _ -> T.intercalate "\n" (map line (BS.split 10 bytes))
+  where
+    line l = either (const (TE.decodeLatin1 l)) id (TE.decodeUtf8' l)
 
 prepare :: Text -> Text
 prepare = T.intercalate "\n" . map stripLine . T.splitOn "\n" . T.map normChar
@@ -142,15 +154,18 @@ tokenize :: Text -> [Token]
 tokenize = map canonical . filter (not . skippable . tokKey) . merge . raw 0
   where
     raw :: Int -> Text -> [Token]
-    raw i t = case T.uncons t of
-      Nothing -> []
-      Just (c, cs)
-        | isSpace c -> raw (i + 1) cs
-        | isSeparator c -> Token (T.singleton c) i (i + 1) : raw (i + 1) cs
-        | otherwise ->
-            let (w, rest) = T.break (\x -> isSpace x || isSeparator x) t
-                n = T.length w
-             in Token (T.toLower w) i (i + n) : raw (i + n) rest
+    raw i0 t0 =
+      let (spaces, t) = T.span isSpace t0
+          i = i0 + T.length spaces
+       in case T.uncons t of
+            Nothing -> []
+            Just (c, cs)
+              | isSeparator c -> Token (T.singleton c) i (i + 1) : raw (i + 1) cs
+              | otherwise ->
+                  let (w, rest) = T.break (\x -> isSpace x || isSeparator x) t
+                      n = T.length w
+                   in Token (lowercase w) i (i + n) : raw (i + n) rest
+    lowercase w = if T.any (\c -> toLower c /= c) w then T.toLower w else w
 
 -- | the multi-word equivalences, done on tokens
 merge :: [Token] -> [Token]
@@ -178,7 +193,7 @@ canonical t = t {tokKey = normalizeKey (tokKey t)}
 normalizeKey :: Text -> Text
 normalizeKey k =
   let k' = if "--" `T.isInfixOf` k then collapseDashes k else k
-   in Map.findWithDefault k' k' equivalents
+   in HM.lookupDefault k' k' equivalents
   where
     -- Java maps each run of one or two dashes to one dash
     collapseDashes = T.pack . squash . T.unpack
@@ -191,14 +206,20 @@ normalizeKey k =
 -- would have taken off the end of a line. a run in the middle of a line, or
 -- before a tag in a template, would otherwise collapse into a dash
 skippable :: Text -> Bool
-skippable k =
-  k `elem` ["//", "/*", "*/", "/**", "#", "##", "*", "**", "\"\"\"", "/", "=begin", "=end", "^l"]
-    || (T.length k >= 3 && T.all (\c -> c == '-' || c == '=' || c == '*') k)
+skippable k = case T.uncons k of
+  Just (c, _)
+    | c `elem` ("/*#\"=^-" :: String) ->
+        k `Set.member` skippableKeys
+          || (T.length k >= 3 && T.all (\x -> x == '-' || x == '=' || x == '*') k)
+  _ -> False
+
+skippableKeys :: Set.Set Text
+skippableKeys = Set.fromList ["//", "/*", "*/", "/**", "#", "##", "*", "**", "\"\"\"", "/", "=begin", "=end", "^l"]
 
 -- | LicenseTextHelper.NORMALIZE_TOKENS and spdx.org/licenses/equivalentwords.txt
-equivalents :: Map.Map Text Text
+equivalents :: HM.HashMap Text Text
 equivalents =
-  Map.fromList
+  HM.fromList
     [ ("&", "and"),
       ("acknowledgment", "acknowledgement"),
       ("analogue", "analog"),

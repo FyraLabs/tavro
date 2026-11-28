@@ -15,14 +15,12 @@ import Data.Map.Strict qualified as Map
 import Data.Maybe (catMaybes, fromMaybe, isNothing)
 import Data.Text (Text)
 import Data.Text qualified as T
-import Data.Text.Encoding qualified as TE
-import Data.Text.Encoding.Error (lenientDecode)
 import Data.Text.IO qualified as TIO
 import Data.Version (showVersion)
 import GHC.IO.Encoding (setFileSystemEncoding, setForeignEncoding, setLocaleEncoding)
 import Options.Applicative
 import Paths_tavro (version)
-import System.Directory (doesDirectoryExist, listDirectory, pathIsSymbolicLink)
+import System.Directory (doesDirectoryExist, doesFileExist, getFileSize, listDirectory, pathIsSymbolicLink)
 import System.Exit (ExitCode (..), exitWith)
 import System.FilePath (addTrailingPathSeparator, (</>))
 import System.IO (hIsTerminalDevice, hPutStrLn, hSetEncoding, mkTextEncoding, stderr, stdin, stdout)
@@ -34,6 +32,7 @@ import Tavro.Report
 import Tavro.Spdx (hasNoLicense, idsFromEntries)
 import Tavro.Stack
 import Tavro.Submodules
+import Tavro.Text (decodeLenient)
 
 exitNoMatch, exitUsage :: ExitCode
 exitNoMatch = ExitFailure 1
@@ -74,31 +73,32 @@ optsP = do
     flag' WholeOnly (long "whole" <> short 'w' <> help "only report licenses that are the whole file, never ones found inside it")
       <|> flag' Everything (long "inside" <> short 'i' <> help "also look for licenses inside the file when it's a license as a whole, like an exception after a GPL")
       <|> pure Auto
-  optDeprecated <- switch (long "deprecated" <> help "match deprecated ids too, like GPL-2.0 next to GPL-2.0-only")
-  optNoExceptions <- switch (long "no-exceptions" <> help "leave out license exceptions")
-  optOnly <- many (strOption (long "license" <> short 'l' <> metavar "ID" <> help "only try this license, repeatable"))
-  optData <- optional (strOption (long "data" <> metavar "DIR" <> help "use a spdx/license-list-data checkout instead of the license list built in"))
+  optDeprecated <- switch (long "deprecated" <> hidden <> help "match deprecated ids too, like GPL-2.0 next to GPL-2.0-only")
+  optNoExceptions <- switch (long "no-exceptions" <> hidden <> help "leave out license exceptions")
+  optOnly <- many (strOption (long "license" <> hidden <> short 'l' <> metavar "ID" <> completeWith licenseIds <> help "only try this license, repeatable"))
+  optData <- optional (strOption (long "data" <> hidden <> metavar "DIR" <> action "directory" <> help "use a spdx/license-list-data checkout instead of the license list built in"))
   optFormat <-
-    option (eitherReader format) (long "format" <> short 'f' <> metavar "FORMAT" <> help "text (default) or json")
+    option (eitherReader format) (long "format" <> hidden <> short 'f' <> metavar "FORMAT" <> help "text (default) or json")
       <|> flag' Json (long "json" <> help "same as --format json")
       <|> pure Text
-  list <- switch (long "list" <> help "list the license and exception ids that can be matched")
-  cabal <- switch (long "cabal" <> help "list the licenses of the Hackage packages linked into a cabal project's executables, like %cargo_license_online does for crates. FILE is the project directory, . by default, and it needs a build plan, from cabal build or cabal build --dry-run")
-  stack <- switch (long "stack" <> help "the same for a stack project, from stack ls dependencies")
-  submodules <- switch (long "submodules" <> help "list the licenses of a git checkout's submodules, nested ones too, from the license files at each one's top. FILE is the checkout, . by default, and its submodules need to be checked out, like with git submodule update --init --recursive")
+  list <- switch (long "list" <> hidden <> help "list the license and exception ids that can be matched")
+  cabal <- switch (long "cabal" <> hidden <> help "list the licenses of the Hackage packages linked into a cabal project's executables, like %cargo_license_online does for crates. FILE is the project directory, . by default, and it needs a build plan, from cabal build or cabal build --dry-run")
+  stack <- switch (long "stack" <> hidden <> help "the same for a stack project, from stack ls dependencies")
+  submodules <- switch (long "submodules" <> hidden <> help "list the licenses of a git checkout's submodules, nested ones too, from the license files at each one's top. FILE is the checkout, . by default, and its submodules need to be checked out, like with git submodule update --init --recursive")
   coFormat <-
-    flag' Summary (long "summary" <> help "with --cabal, --stack, or --submodules, only the licenses, one per line, like %cargo_license_summary_online")
-      <|> flag' Preamble (long "preamble" <> help "with --cabal, --stack, or --submodules, the licenses joined with AND for a spec's License:, like %cargo_license_preamble_online")
+    flag' Summary (long "summary" <> hidden <> help "with --cabal, --stack, or --submodules, only the licenses, one per line, like %cargo_license_summary_online")
+      <|> flag' Preamble (long "preamble" <> hidden <> help "with --cabal, --stack, or --submodules, the licenses joined with AND for a spec's License:, like %cargo_license_preamble_online")
       <|> pure PerPackage
-  coComponents <- many (strOption (long "component" <> short 'c' <> metavar "NAME" <> help "with --cabal, look at this component, like exe:tavro, instead of every executable. repeatable"))
-  coPackageDbs <- many (strOption (long "package-db" <> metavar "DIR" <> help "with --cabal or --stack, also look for installed packages here first"))
-  coStackArgs <- many (strOption (long "stack-option" <> metavar "ARG" <> help "with --stack, pass this to stack, like --stack-option=--system-ghc. repeatable"))
-  coTests <- switch (long "test" <> help "with --stack, count the project's test suites too")
-  coBuilddir <- strOption (long "builddir" <> metavar "DIR" <> value "dist-newstyle" <> showDefault <> help "with --cabal, the project's build directory")
-  explainId <- optional (strOption (long "explain" <> metavar "ID" <> help "say where each FILE stops matching license ID"))
-  files <- many (strArgument (metavar "FILE..." <> help "files or directories to identify, - for stdin (the default)"))
+  coComponents <- many (strOption (long "component" <> hidden <> short 'c' <> metavar "NAME" <> help "with --cabal, look at this component, like exe:tavro, instead of every executable. repeatable"))
+  coPackageDbs <- many (strOption (long "package-db" <> hidden <> metavar "DIR" <> action "directory" <> help "with --cabal or --stack, also look for installed packages here first"))
+  coStackArgs <- many (strOption (long "stack-option" <> hidden <> metavar "ARG" <> help "with --stack, pass this to stack, like --stack-option=--system-ghc. repeatable"))
+  coTests <- switch (long "test" <> hidden <> help "with --stack, count the project's test suites too")
+  coBuilddir <- strOption (long "builddir" <> hidden <> metavar "DIR" <> action "directory" <> value "dist-newstyle" <> showDefault <> help "with --cabal, the project's build directory")
+  explainId <- optional (strOption (long "explain" <> metavar "ID" <> completeWith licenseIds <> help "say where each FILE stops matching license ID"))
+  files <- many (strArgument (metavar "FILE..." <> action "file" <> help "files or directories to identify, - for stdin (the default)"))
   pure Opts {optAction = pickAction list cabal stack submodules explainId files, optCabal = CabalOpts {..}, ..}
   where
+    licenseIds = map (T.unpack . eId) (llEntries embedded)
     pickAction list cabal stack submodules explainId files
       | list = List
       | submodules = Submodules (projectDir files)
@@ -121,7 +121,10 @@ data Input = Input
 data Origin = NamedOnCommandLine | FoundInDirectory | CouldNotList String
   deriving stock (Eq)
 
-data Contents = Unreadable String | SkippedBinary | Contents Text
+data Contents = Unreadable String | SkippedBinary | SkippedLarge Integer | Contents Text
+
+largestFoundFile :: Integer
+largestFoundFile = 10 * 1024 * 1024
 
 -- | a directory stands for the files under it. hidden files and
 -- directories are skipped, like .git, and so are symlinked directories,
@@ -141,20 +144,28 @@ expand path = do
             Left (e :: IOException) -> pure [Input p (CouldNotList (show e))]
             Right (True, True) -> pure []
             Right (True, False) -> walk p
+            Right (False, True) -> do
+              target <- doesFileExist p
+              pure [Input p FoundInDirectory | target]
             Right _ -> pure [Input p FoundInDirectory]
 
 -- | a binary file found in a directory can't be a license text, so it's
--- skipped. license files aren't always UTF-8, and a lone Latin-1 byte
--- shouldn't stop the rest of the file from matching
+-- skipped, and so is a huge one, which is generated code or data far more
+-- often than a license. license files aren't always UTF-8, and a lone
+-- Latin-1 byte shouldn't stop the rest of the file from matching
 readInput :: Input -> IO Contents
 readInput Input {inOrigin = CouldNotList err} = pure (Unreadable err)
 readInput Input {..} = do
-  r <- try (if inPath == "-" then BS.getContents else BS.readFile inPath)
-  pure $ case r of
-    Left (e :: IOException) -> Unreadable (show e)
-    Right bytes
-      | inOrigin == FoundInDirectory && BS.elem 0 (BS.take 8000 bytes) -> SkippedBinary
-      | otherwise -> Contents (TE.decodeUtf8With lenientDecode bytes)
+  size <- if inOrigin == FoundInDirectory then either (\(_ :: IOException) -> 0) id <$> try (getFileSize inPath) else pure 0
+  if size > largestFoundFile
+    then pure (SkippedLarge size)
+    else do
+      r <- try (if inPath == "-" then BS.getContents else BS.readFile inPath)
+      pure $ case r of
+        Left (e :: IOException) -> Unreadable (show e)
+        Right bytes
+          | inOrigin == FoundInDirectory && BS.elem 0 (BS.take 8000 bytes) -> SkippedBinary
+          | otherwise -> Contents (decodeLenient bytes)
 
 useUtf8Everywhere :: IO ()
 useUtf8Everywhere = do
@@ -208,7 +219,8 @@ main = do
           { oSearch = optSearch,
             oDeprecated = optDeprecated,
             oExceptions = not optNoExceptions,
-            oOnly = optOnly
+            oOnly = optOnly,
+            oParallel = True
           }
       known = map eId (llEntries ll)
   forM_ optOnly $ \i ->
@@ -222,7 +234,7 @@ main = do
       (results, failed) <-
         forEachInput
           paths
-          (\path txt -> FileResult path (identify opts ll txt))
+          (\alone path txt -> FileResult path (identify opts {oParallel = alone} ll txt))
           (length . frHits)
           (\r -> when (optFormat == Text) $ TIO.putStr (renderText [r]))
       when (optFormat == Json) $ LBS.putStr (render Json (llVersion ll) results)
@@ -236,7 +248,7 @@ main = do
       (verdicts, failed) <-
         forEachInput
           paths
-          (\path txt -> (path, explain entry txt))
+          (\_ path txt -> (path, explain entry txt))
           (\(_, x) -> x `seq` 0)
           (\(path, x) -> TIO.putStrLn (T.pack path <> ": " <> describe lid x))
       finish (any ((/= Matches) . snd) verdicts, failed)
@@ -251,9 +263,10 @@ main = do
 -- | run a pure check over every input on a pool of workers, one per
 -- core, and emit the results in order as they're ready. a file that can't
 -- be read is reported and skipped, and the Bool says whether any were
-forEachInput :: [FilePath] -> (FilePath -> Text -> a) -> (a -> Int) -> (a -> IO ()) -> IO ([a], Bool)
+forEachInput :: [FilePath] -> (Bool -> FilePath -> Text -> a) -> (a -> Int) -> (a -> IO ()) -> IO ([a], Bool)
 forEachInput paths check force emit = do
   inputs <- concat <$> mapM expand (if null paths then ["-"] else paths)
+  let alone = length inputs == 1
   slots <- mapM (const newEmptyMVar) inputs
   queue <- newMVar (zip inputs slots)
   workers <- getNumCapabilities
@@ -263,22 +276,28 @@ forEachInput paths check force emit = do
           Just (input, slot) -> do
             outcome <-
               readInput input >>= \case
-                Unreadable err -> pure (Left (inPath input, err))
-                SkippedBinary -> pure (Right Nothing)
+                Unreadable err -> pure (Failed ("can't read " <> inPath input <> ": " <> err))
+                SkippedBinary -> pure Skipped
+                SkippedLarge size ->
+                  pure (SkippedWithNote (inPath input <> " is " <> show (size `div` (1024 * 1024)) <> " MiB, so it's skipped. name it on the command line to check it anyway"))
                 Contents txt -> do
-                  let r = check (inPath input) txt
+                  let r = check alone (inPath input) txt
                   _ <- evaluate (force r)
-                  pure (Right (Just r))
+                  pure (Done r)
             putMVar slot outcome
             worker
   replicateM_ workers (forkIO worker)
-  outcomes <- forM slots $ \slot ->
-    takeMVar slot >>= \case
-      Left (path, err) -> do
-        hPutStrLn stderr ("tavro: can't read " <> path <> ": " <> err)
-        pure Nothing
-      Right r -> mapM_ emit r >> pure (Just r)
-  pure ([r | Just (Just r) <- outcomes], any null outcomes)
+  outcomes <- forM slots $ \slot -> do
+    outcome <- takeMVar slot
+    case outcome of
+      Failed msg -> hPutStrLn stderr ("tavro: " <> msg)
+      SkippedWithNote msg -> hPutStrLn stderr ("tavro: " <> msg)
+      Skipped -> pure ()
+      Done r -> emit r
+    pure outcome
+  pure ([r | Done r <- outcomes], not (null [() | Failed _ <- outcomes]))
+
+data Outcome a = Failed String | Skipped | SkippedWithNote String | Done a
 
 -- | what %cargo_license_online and friends do for crates, for the
 -- Hackage packages a cabal or stack project links in. notes go to stderr,

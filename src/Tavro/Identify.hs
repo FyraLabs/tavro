@@ -52,11 +52,13 @@ data Options = Options
     oDeprecated :: Bool,
     oExceptions :: Bool,
     -- | only these ids, when not empty
-    oOnly :: [Text]
+    oOnly :: [Text],
+    -- | try templates in parallel, for when only one text is being looked at
+    oParallel :: Bool
   }
 
 defaultOptions :: Options
-defaultOptions = Options {oSearch = Auto, oDeprecated = False, oExceptions = True, oOnly = []}
+defaultOptions = Options {oSearch = Auto, oDeprecated = False, oExceptions = True, oOnly = [], oParallel = True}
 
 data Hit = Hit
   { hEntry :: Entry,
@@ -84,23 +86,26 @@ identify opts ll raw = case oSearch opts of
     s = subject raw
     entries = selectEntries opts ll
     n = subjectSize s
-    tried mode matcher = [(e, r) | (e, Just r) <- zip entries (parallelMap (try mode . matcher) entries)]
+    mapping = if oParallel opts then parallelMap else map
+    tried mode matcher = [(e, r) | (e, Just r) <- zip entries (mapping (try mode . matcher) entries)]
     -- forced inside the Just, or sparking it would only build the Just
     try mode = \case
-      Nothing -> Nothing
-      Just m -> let r = run mode m s in r `seq` Just r
+      Just (required, m) | all (subjectHas s) required -> let r = run mode m s in r `seq` Just r
+      _ -> Nothing
 
     whole =
       sortOn
-        (\h -> (Down (length (matcherRequired (eMatcher (hEntry h)))), eId (hEntry h)))
-        [hit Whole e 0 n | (e, Matched _ _) <- tried Exactly (Just . eMatcher)]
+        (\h -> (Down (length (eRequired (hEntry h))), eId (hEntry h)))
+        [hit Whole e 0 n | (e, Matched _ _) <- tried Exactly wholeLicense]
 
     -- a license's text and its header can both be in a file, like a GPL
     -- with its how-to-apply notice. the header is part of the text then
     partial =
       sortOn (\h -> (fst (hSpan h), Down (snd (hSpan h)), eId (hEntry h))) . dropContained $
-        [hit Inside e a b | (e, Matched a b) <- tried Within (Just . eMatcher)]
+        [hit Inside e a b | (e, Matched a b) <- tried Within wholeLicense]
           <> [hit Header e a b | (e, Matched a b) <- tried Within eHeader]
+
+    wholeLicense e = Just (eRequired e, eMatcher e)
 
     hit how e a b =
       Hit

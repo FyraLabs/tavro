@@ -27,12 +27,12 @@ import Data.Maybe (mapMaybe)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
-import Data.Text.Encoding.Error (lenientDecode)
 import System.Directory (doesDirectoryExist, doesFileExist, listDirectory)
 import System.FilePath (takeFileName, (</>))
-import Tavro.Match (Matcher, compileMatcher)
+import Tavro.Match (Matcher, compileMatcher, matcherRequired)
+import Tavro.Required (readRequiredKeys, requiredKeysIn)
 import Tavro.Template (parseTemplate)
-import Tavro.Text (prepareTemplate)
+import Tavro.Text (decodeLenient, prepareTemplate)
 
 data Kind = License | Exception
   deriving stock (Eq, Ord, Show)
@@ -45,8 +45,12 @@ data Entry = Entry
     eOsiApproved :: Bool,
     -- | lazy, so only the templates a run needs get compiled
     eMatcher :: Matcher,
-    -- | the standard license header, the notice that goes in source files
-    eHeader :: Maybe Matcher
+    -- | the keys every match has to contain, worked out at build time for
+    -- the embedded list so the prefilter doesn't compile anything
+    eRequired :: [Text],
+    -- | the standard license header, the notice that goes in source files,
+    -- and its required keys
+    eHeader :: Maybe ([Text], Matcher)
   }
 
 data LicenseList = LicenseList
@@ -91,20 +95,22 @@ instance FromJSON Exceptions where
 
 -- | licenses.json, exceptions.json, and the template and header template
 -- files, by name
-fromParts :: ByteString -> ByteString -> [(FilePath, ByteString)] -> [(FilePath, ByteString)] -> Either String LicenseList
-fromParts licensesJson exceptionsJson templates headers = do
+fromParts :: ByteString -> ByteString -> [(FilePath, ByteString)] -> [(FilePath, ByteString)] -> Map.Map FilePath [Text] -> Either String LicenseList
+fromParts licensesJson exceptionsJson templates headers precomputed = do
   Licenses (version, ls) <- eitherDecodeStrict licensesJson
   Exceptions es <- eitherDecodeStrict exceptionsJson
-  let lookupFor files =
-        let byFile = Map.fromList [(takeFileName f, b) | (f, b) <- files]
+  let lookupFor prefix files =
+        let byFile = Map.fromList [(takeFileName f, (prefix </> takeFileName f, b)) | (f, b) <- files]
          in \l ->
               -- deprecated ids keep theirs under a prefix
               Map.lookup (T.unpack (lId l) <> ".template.txt") byFile
                 <|> (if lDeprecated l then Map.lookup ("deprecated_" <> T.unpack (lId l) <> ".template.txt") byFile else Nothing)
-      template = lookupFor templates
-      header = lookupFor headers
+      template = lookupFor "template" templates
+      header = lookupFor "header" headers
+      required (key, _) matcher = Map.findWithDefault (matcherRequired matcher) key precomputed
       entry kind l = do
-        bytes <- template l
+        found@(_, bytes) <- template l
+        let matcher = matcherOf bytes
         pure
           Entry
             { eId = lId l,
@@ -112,8 +118,9 @@ fromParts licensesJson exceptionsJson templates headers = do
               eKind = kind,
               eDeprecated = lDeprecated l,
               eOsiApproved = lOsi l,
-              eMatcher = matcherOf bytes,
-              eHeader = matcherOf <$> header l
+              eMatcher = matcher,
+              eRequired = required found matcher,
+              eHeader = (\h@(_, hb) -> let hm = matcherOf hb in (required h hm, hm)) <$> header l
             }
   pure
     LicenseList
@@ -121,7 +128,7 @@ fromParts licensesJson exceptionsJson templates headers = do
         llEntries = mapMaybe (entry License) ls <> mapMaybe (entry Exception) es
       }
   where
-    matcherOf = compileMatcher . parseTemplate . prepareTemplate . TE.decodeUtf8With lenientDecode
+    matcherOf = compileMatcher . parseTemplate . prepareTemplate . decodeLenient
 
 embedded :: LicenseList
 embedded =
@@ -131,6 +138,11 @@ embedded =
       $(embedFile "data/exceptions.json")
       $(embedDir "data/template")
       $(embedDir "data/header")
+      ( Map.fromList
+          ( [("template" </> f, ks) | (f, ks) <- readRequiredKeys $(requiredKeysIn "data/template")]
+              <> [("header" </> f, ks) | (f, ks) <- readRequiredKeys $(requiredKeysIn "data/header")]
+          )
+      )
 
 -- | a license-list-data checkout or release, or a directory laid out like
 -- this package's data/
@@ -153,7 +165,7 @@ fromDirectory dir = either (\(e :: IOException) -> Left (show e)) id <$> try loa
           pure $
             if null templates
               then Left (dir </> "template" <> " has no .template.txt files")
-              else fromParts lic exc templates headers
+              else fromParts lic exc templates headers Map.empty
         _ -> pure (Left (dir <> " has no licenses.json and template/ directory"))
     readTemplates d = do
       names <- filter (".template.txt" `isSuffixOf`) <$> listDirectory d

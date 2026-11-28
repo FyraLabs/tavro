@@ -22,6 +22,7 @@ module Tavro.Match
     matcherRequired,
     subject,
     subjectKeys,
+    subjectHas,
     subjectText,
     subjectTokens,
     subjectSize,
@@ -31,7 +32,11 @@ module Tavro.Match
   )
 where
 
+import Control.Monad.ST (runST)
+import Data.Char (isSpace)
 import Data.Containers.ListUtils (nubOrd)
+import Data.HashMap.Strict qualified as HM
+import Data.Int (Int32)
 import Data.IntSet qualified as IS
 import Data.List (sortOn)
 import Data.Map.Strict qualified as Map
@@ -40,6 +45,7 @@ import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Vector qualified as V
 import Data.Vector.Unboxed qualified as VU
+import Data.Vector.Unboxed.Mutable qualified as MVU
 import Tavro.Regex (Regex)
 import Tavro.Regex qualified as Re
 import Tavro.Template
@@ -122,12 +128,15 @@ choice pc (alt : alts) =
 data Subject = Subject
   { sText :: Text,
     sChars :: VU.Vector Char,
-    sKeys :: V.Vector Text,
-    sStarts :: VU.Vector Int,
-    sEnds :: VU.Vector Int,
-    -- | where each key occurs, ascending
-    sPositions :: Map.Map Text (VU.Vector Int),
-    sNewlines :: VU.Vector Int
+    sKeyIds :: Map.Map Text Int,
+    sKeys :: VU.Vector Int32,
+    sStarts :: VU.Vector Int32,
+    sEnds :: VU.Vector Int32,
+    -- | the token positions of key i are sOccurrences[sOccurrenceStart[i] .. sOccurrenceStart[i + 1]), ascending
+    sOccurrenceStart :: VU.Vector Int,
+    sOccurrences :: VU.Vector Int32,
+    sNewlines :: VU.Vector Int,
+    sParagraphBreaks :: VU.Vector Int
   }
 
 subject :: Text -> Subject
@@ -135,25 +144,72 @@ subject raw =
   Subject
     { sText = txt,
       sChars = chars,
-      sKeys = V.fromList (map tokKey toks),
-      sStarts = VU.fromList (map tokStart toks),
-      sEnds = VU.fromList (map tokEnd toks),
-      sPositions = VU.fromList . reverse <$> Map.fromListWith (<>) [(tokKey t, [i]) | (i, t) <- zip [0 ..] toks],
-      sNewlines = VU.elemIndices '\n' chars
+      sKeyIds = keyIds,
+      sKeys = keys,
+      sStarts = starts,
+      sEnds = ends,
+      sOccurrenceStart = occurrenceStart,
+      sOccurrences = occurrences,
+      sNewlines = newlines,
+      sParagraphBreaks = VU.fromList [a | (a, b) <- zip (VU.toList newlines) (drop 1 (VU.toList newlines)), VU.all isSpace (VU.slice a (b - a) chars)]
     }
   where
     txt = prepare raw
-    toks = tokenize txt
-    chars = VU.fromList (T.unpack txt)
+    chars = VU.fromListN (T.length txt) (T.unpack txt)
+    newlines = VU.elemIndices '\n' chars
+    (keyIds, keys, starts, ends) = internTokens (tokenize txt)
+    (occurrenceStart, occurrences) = groupByKey (Map.size keyIds) keys
+
+internTokens :: [Token] -> (Map.Map Text Int, VU.Vector Int32, VU.Vector Int32, VU.Vector Int32)
+internTokens toks = runST $ do
+  let capacity = 1024
+  ks <- MVU.new capacity
+  ss <- MVU.new capacity
+  es <- MVU.new capacity
+  let go !ids !count ks' ss' es' = \case
+        [] -> do
+          k <- VU.freeze (MVU.take count ks')
+          st <- VU.freeze (MVU.take count ss')
+          en <- VU.freeze (MVU.take count es')
+          pure (Map.fromList (HM.toList ids), k, st, en)
+        Token key st en : rest -> do
+          (ks'', ss'', es'') <-
+            if count == MVU.length ks'
+              then (,,) <$> MVU.grow ks' count <*> MVU.grow ss' count <*> MVU.grow es' count
+              else pure (ks', ss', es')
+          let (i, ids') = case HM.lookup key ids of
+                Just known -> (known, ids)
+                Nothing -> let new = HM.size ids in (new, HM.insert key new ids)
+          MVU.write ks'' count (fromIntegral i)
+          MVU.write ss'' count (fromIntegral st)
+          MVU.write es'' count (fromIntegral en)
+          go ids' (count + 1) ks'' ss'' es'' rest
+  go HM.empty 0 ks ss es toks
+
+groupByKey :: Int -> VU.Vector Int32 -> (VU.Vector Int, VU.Vector Int32)
+groupByKey keyCount keys = runST $ do
+  let counts = VU.accumulate (+) (VU.replicate keyCount 0) (VU.map (\k -> (fromIntegral k, 1)) keys)
+      offsets = VU.prescanl' (+) 0 counts `VU.snoc` VU.length keys
+  cursor <- VU.thaw (VU.take keyCount offsets)
+  out <- MVU.new (VU.length keys)
+  VU.iforM_ keys $ \pos key -> do
+    let k = fromIntegral key
+    at <- MVU.read cursor k
+    MVU.write out at (fromIntegral pos)
+    MVU.write cursor k (at + 1)
+  (,) offsets <$> VU.freeze out
+
+subjectHas :: Subject -> Text -> Bool
+subjectHas s k = Map.member k (sKeyIds s)
 
 subjectKeys :: Subject -> Set Text
-subjectKeys = Map.keysSet . sPositions
+subjectKeys = Map.keysSet . sKeyIds
 
 subjectText :: Subject -> Text
 subjectText = sText
 
 subjectSize :: Subject -> Int
-subjectSize = V.length . sKeys
+subjectSize = VU.length . sKeys
 
 -- | the 1-based line a token starts on. one past the last token is the
 -- last line
@@ -162,7 +218,7 @@ lineOfToken s i = 1 + newlinesBefore 0 (VU.length nls)
   where
     nls = sNewlines s
     off
-      | i < V.length (sKeys s) = sStarts s VU.! i
+      | i < VU.length (sKeys s) = fromIntegral (sStarts s VU.! i)
       | otherwise = max 0 (VU.length (sChars s) - 1)
     newlinesBefore lo hi
       | lo >= hi = lo
@@ -172,7 +228,9 @@ lineOfToken s i = 1 + newlinesBefore 0 (VU.length nls)
         mid = (lo + hi) `div` 2
 
 subjectTokens :: Subject -> [Token]
-subjectTokens s = zipWith3 Token (V.toList (sKeys s)) (VU.toList (sStarts s)) (VU.toList (sEnds s))
+subjectTokens s = zipWith3 Token (map ((keyTexts V.!) . fromIntegral) (VU.toList (sKeys s))) (map fromIntegral (VU.toList (sStarts s))) (map fromIntegral (VU.toList (sEnds s)))
+  where
+    keyTexts = V.fromList (map fst (sortOn snd (Map.toList (sKeyIds s))))
 
 data Mode
   = -- | the whole text is the license (B.3.3: no additional text)
@@ -191,7 +249,7 @@ data Result
 
 run :: Mode -> Matcher -> Subject -> Result
 run mode m s
-  | not (all (`Map.member` sPositions s) (mRequired m)) = NoMatch 0 0
+  | not (all (`Map.member` sKeyIds s) (mRequired m)) = NoMatch 0 0
   | otherwise = case mode of
       Exactly -> fst (search (== n) IS.empty (0, 0) 0 [(0, 0)])
       Within -> case firstStart (const True) IS.empty (0, 0) starts of
@@ -199,20 +257,25 @@ run mode m s
         (r, _) -> r
   where
     prog = mProg m
-    n = V.length (sKeys s)
+    n = VU.length (sKeys s)
     width = n + 1
-    keyAt i = sKeys s V.! i
-    occurrencesFrom k from = case Map.lookup k (sPositions s) of
-      Nothing -> []
-      Just ps -> VU.toList (VU.drop (firstAtLeast ps from 0 (VU.length ps)) ps)
+    keyAt i = fromIntegral (sKeys s VU.! i) :: Int
+    litIds = V.map (\case ILit k -> Map.findWithDefault (-1) k (sKeyIds s); _ -> -1) prog
+    occurrencesFrom :: Int -> Int -> [Int]
+    occurrencesFrom k from
+      | k < 0 = []
+      | otherwise =
+          let lo = sOccurrenceStart s VU.! k
+              ps = VU.slice lo (sOccurrenceStart s VU.! (k + 1) - lo) (sOccurrences s)
+           in map fromIntegral (VU.toList (VU.drop (firstAtLeast ps (fromIntegral from) 0 (VU.length ps)) ps))
     firstAtLeast ps x lo hi
       | lo >= hi = lo
       | ps VU.! mid < x = firstAtLeast ps x (mid + 1) hi
       | otherwise = firstAtLeast ps x lo mid
       where
         mid = (lo + hi) `div` 2
-    startOff i = if i < n then sStarts s VU.! i else VU.length (sChars s)
-    gapStart i = if i > 0 then sEnds s VU.! (i - 1) else 0
+    startOff i = if i < n then fromIntegral (sStarts s VU.! i) else VU.length (sChars s)
+    gapStart i = if i > 0 then fromIntegral (sEnds s VU.! (i - 1)) else 0
 
     -- inside a larger text, a match starts at a literal that can come first
     -- (after leaving out leading optionals), or at the first required one.
@@ -222,8 +285,8 @@ run mode m s
         fst
         [ (pos, pc)
         | pc <- IS.toList (IS.fromList (maybe id (:) (mAnchor m) (leadingLits 0 IS.empty))),
-          ILit k <- [prog V.! pc],
-          pos <- occurrencesFrom k 0
+          ILit _ <- [prog V.! pc],
+          pos <- occurrencesFrom (litIds V.! pc) 0
         ]
     leadingLits pc seen
       | pc `IS.member` seen = []
@@ -260,8 +323,8 @@ run mode m s
       (pc, pos) : stack
         | IS.member key visited -> search done visited best origin stack
         | otherwise -> case prog V.! pc of
-            ILit k
-              | pos < n && keyAt pos == k -> continue [(pc + 1, pos + 1)]
+            ILit _
+              | pos < n && keyAt pos == litIds V.! pc -> continue [(pc + 1, pos + 1)]
               | otherwise -> stuck
             IJmp a -> continue [(a, pos)]
             ISplit a b -> continue [(a, pos), (b, pos)]
@@ -284,23 +347,50 @@ run mode m s
     -- a .+ var whose match comes early never scans the rest of the text
     varEnds re pc pos =
       let follow = nextReal (pc + 1)
-          candidates = case prog V.! follow of
-            ILit k -> occurrencesFrom k pos
+          reachable = case Re.maxLength re of
+            Just len -> takeWhile (\j -> lowestEnd j <= startOff pos + len)
+            Nothing
+              | Re.spansToEnd re && not commitsLikeJava -> takeWhile (\j -> lowestEnd j <= paragraphEnd (startOff pos))
+              | otherwise -> id
+          candidates = reachable $ case prog V.! follow of
+            ILit _ -> occurrencesFrom (litIds V.! follow) pos
             _ -> [pos .. n]
+          lowestEnd j = if j > pos then fromIntegral (sStarts s VU.! (j - 1)) + 1 else gapStart j
           -- a var can start anywhere between the token before it and its
           -- first token, since the gap can hold punctuation that was
           -- dropped, like the // in https://
           inGroups size cs = case splitAt size cs of
             ([], _) -> []
             (group, rest) ->
-              let ends = Re.endsUpTo (startOff (last group)) re (sChars s) (gapStart pos) (startOff pos)
-               in filter (fits ends) group <> inGroups (size * 2) rest
+              let (ends, complete) = Re.endsUpTo (startOff (last group)) re (sChars s) (gapStart pos) (startOff pos)
+                  later
+                    | complete = filter (fits ends) (takeWhile (\j -> lowestEnd j <= Re.lastEnd ends) rest)
+                    | otherwise = inGroups (size * 2) rest
+               in filter (fits ends) group <> later
           -- like Java, which counts the tokens in what the regex matched,
           -- a match can end partway into the var's last token: (\*or\*|or)
           -- covers a token or* whose leading * went with the comment markers
-          fits ends j =
-            Re.anyEndIn ends (if j > pos then sStarts s VU.! (j - 1) + 1 else gapStart j) (startOff j)
-       in inGroups 1 candidates
+          fits ends j = Re.anyEndIn ends (lowestEnd j) (startOff j)
+          followingText = map (litIds V.!) (takeWhile isLit (take 15 [follow .. V.length prog - 1]))
+          commitsLikeJava = Re.spansToEnd re && length followingText >= 3
+          linesUp j = and [j + d < n && keyAt (j + d) == k | (d, k) <- zip [0 ..] followingText]
+          firstFit
+            | commitsLikeJava = take 1 . filter linesUp
+            | otherwise = id
+       in firstFit (inGroups 1 candidates)
+    isLit pc = case prog V.! pc of
+      ILit _ -> True
+      _ -> False
+    paragraphEnd off =
+      let breaks = sParagraphBreaks s
+          i = firstAtLeastInt breaks off 0 (VU.length breaks)
+       in if i < VU.length breaks then breaks VU.! i else VU.length (sChars s)
+    firstAtLeastInt ps x lo hi
+      | lo >= hi = lo
+      | ps VU.! mid < x = firstAtLeastInt ps x (mid + 1) hi
+      | otherwise = firstAtLeastInt ps x lo mid
+      where
+        mid = (lo + hi) `div` 2
     nextReal pc = case prog V.! pc of
       IJmp a -> nextReal a
       _ -> pc
