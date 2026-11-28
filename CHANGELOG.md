@@ -9,13 +9,16 @@ first release.
 - whole-file matches, licenses inside a file, and standard license headers
   in source files, with the lines they're on
 - `--explain` says where a file stops matching a license
-- text and json output, directories walked, binary files skipped
+- text and json output, directories walked, binary files and files over
+  10 MiB in them skipped
 - license list 3.29.0 built in, `--data` for a license-list-data checkout
 - `--cabal` lists the licenses of the Hackage packages a cabal project links
   into its executables, from its build plan, with `--summary` and
   `--preamble` shaped like Terra's `%cargo_license_summary_online` and
   `%cargo_license_preamble_online`. license files are checked against the
   declared licenses
+- `--preamble` always gives a valid SPDX expression (LicenseRef- for
+  licenses that aren't SPDX), and fails when a package has no license
 - `--stack` does the same for stack projects, from `stack ls dependencies`,
   following installed libraries through the package databases
 - `--submodules` lists the licenses of a git checkout's submodules, nested
