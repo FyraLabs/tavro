@@ -1,3 +1,5 @@
+{-# LANGUAGE MultiWayIf #-}
+
 -- | normalizing and tokenizing license text, after Spdx-Java-Library's
 -- LicenseTextHelper and the SPDX matching guidelines (spec annex B).
 --
@@ -35,6 +37,7 @@ import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
+import Data.Text.Unsafe qualified as TU
 
 data Token = Token
   { -- | what equivalence compares
@@ -151,32 +154,72 @@ isSeparator = \case
 
 -- | tokens of already 'prepare'd text
 tokenize :: Text -> [Token]
-tokenize = map canonical . filter (not . skippable . tokKey) . merge . raw 0
-  where
-    raw :: Int -> Text -> [Token]
-    raw i0 t0 =
-      let (spaces, t) = T.span isSpace t0
-          i = i0 + T.length spaces
-       in case T.uncons t of
-            Nothing -> []
-            Just (c, cs)
-              | isSeparator c -> Token (T.singleton c) i (i + 1) : raw (i + 1) cs
-              | otherwise ->
-                  let (w, rest) = T.break (\x -> isSpace x || isSeparator x) t
-                      n = T.length w
-                   in Token (lowercase w) i (i + n) : raw (i + n) rest
-    lowercase w = if T.any (\c -> toLower c /= c) w then T.toLower w else w
+tokenize = keyed . rawTokens
 
--- | the multi-word equivalences, done on tokens
-merge :: [Token] -> [Token]
-merge ts = case ts of
-  Token "(" s _ : Token "c" _ _ : Token ")" _ e : rest | e - s == 3 -> Token "-c-" s e : merge rest
-  Token "'" s e1 : Token "'" s2 e : rest | s2 == e1 -> Token "\"" s e : merge rest
+rawTokens :: Text -> [Token]
+rawTokens txt = between 0 0
+  where
+    size = TU.lengthWord8 txt
+    between !byte !char
+      | byte >= size = []
+      | otherwise =
+          let TU.Iter c width = TU.iter txt byte
+           in if
+                | isSpaceFast c -> between (byte + width) (char + 1)
+                | Just key <- separatorKey c -> Token key char (char + 1) : between (byte + width) (char + 1)
+                | otherwise -> word byte char (byte + width) (char + 1) (hasUpper c)
+    word !startByte !startChar !byte !char !upper
+      | byte < size,
+        TU.Iter c width <- TU.iter txt byte,
+        not (isSpaceFast c),
+        not (isSeparator c) =
+          word startByte startChar (byte + width) (char + 1) (upper || hasUpper c)
+      | otherwise =
+          let w = TU.takeWord8 (byte - startByte) (TU.dropWord8 startByte txt)
+           in Token (if upper then T.toLower w else w) startChar char : between byte char
+
+isSpaceFast :: Char -> Bool
+isSpaceFast c
+  | c <= ' ' = c == ' ' || (c >= '\t' && c <= '\r')
+  | c < '\x80' = False
+  | otherwise = isSpace c
+
+hasUpper :: Char -> Bool
+hasUpper c
+  | c < '\x80' = c >= 'A' && c <= 'Z'
+  | otherwise = toLower c /= c
+
+separatorKey :: Char -> Maybe Text
+separatorKey = \case
+  '.' -> Just "."
+  ',' -> Just ","
+  '?' -> Just "?"
+  '\'' -> Just "'"
+  '"' -> Just "\""
+  '(' -> Just "("
+  ')' -> Just ")"
+  ';' -> Just ";"
+  ':' -> Just ":"
+  '/' -> Just "/"
+  '[' -> Just "["
+  ']' -> Just "]"
+  '<' -> Just "<"
+  '>' -> Just ">"
+  _ -> Nothing
+
+-- | the multi-word equivalences, then dropping comment-ish tokens and
+-- normalizing the rest, in one pass
+keyed :: [Token] -> [Token]
+keyed ts = case ts of
+  Token "(" s _ : Token "c" _ _ : Token ")" _ e : rest | e - s == 3 -> Token "-c-" s e : keyed rest
+  Token "'" s e1 : Token "'" s2 e : rest | s2 == e1 -> Token "'" s e : keyed rest
   Token "copyright" s _ : Token w _ e : rest
-    | Just k <- lookup w holders -> Token k s e : merge rest
-  Token "per" s _ : Token "cent" _ e : rest -> Token "percent" s e : merge rest
-  Token "sub" s _ : Token "license" _ e : rest -> Token "sub-license" s e : merge rest
-  t : rest -> t : merge rest
+    | Just k <- lookup w holders -> Token k s e : keyed rest
+  Token "per" s _ : Token "cent" _ e : rest -> Token "percent" s e : keyed rest
+  Token "sub" s _ : Token "license" _ e : rest -> Token "sub-license" s e : keyed rest
+  t : rest
+    | skippable (tokKey t) -> keyed rest
+    | otherwise -> t {tokKey = normalizeKey (tokKey t)} : keyed rest
   [] -> []
   where
     holders =
@@ -185,9 +228,6 @@ merge ts = case ts of
         ("owner", "copyright-holder"),
         ("owners", "copyright-holders")
       ]
-
-canonical :: Token -> Token
-canonical t = t {tokKey = normalizeKey (tokKey t)}
 
 -- | keys come from tokenize already lowercased
 normalizeKey :: Text -> Text
