@@ -1,5 +1,4 @@
 {-# LANGUAGE ApplicativeDo #-}
-{-# LANGUAGE MultiWayIf #-}
 
 -- ApplicativeDo lets optsP use do-notation even though optparse's Parser
 -- is only an Applicative, not a Monad
@@ -14,25 +13,25 @@ import Data.ByteString.Lazy qualified as LBS
 import Data.List (isPrefixOf, sort, stripPrefix)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (catMaybes, fromMaybe, isNothing)
-import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
 import Data.Text.Encoding.Error (lenientDecode)
 import Data.Text.IO qualified as TIO
 import Data.Version (showVersion)
-import GHC.IO.Encoding (setFileSystemEncoding, setForeignEncoding, setLocaleEncoding, utf8)
+import GHC.IO.Encoding (setFileSystemEncoding, setForeignEncoding, setLocaleEncoding)
 import Options.Applicative
 import Paths_tavro (version)
 import System.Directory (doesDirectoryExist, listDirectory, pathIsSymbolicLink)
 import System.Exit (ExitCode (..), exitWith)
 import System.FilePath (addTrailingPathSeparator, (</>))
-import System.IO (hIsTerminalDevice, hPutStrLn, hSetEncoding, stderr, stdin, stdout)
+import System.IO (hIsTerminalDevice, hPutStrLn, hSetEncoding, mkTextEncoding, stderr, stdin, stdout)
 import Tavro.Cabal
 import Tavro.Identify
 import Tavro.LicenseList
 import Tavro.Match (matcherWarnings)
 import Tavro.Report
+import Tavro.Spdx (hasNoLicense, idsFromEntries)
 import Tavro.Stack
 import Tavro.Submodules
 
@@ -119,7 +118,7 @@ data Input = Input
     inOrigin :: Origin
   }
 
-data Origin = NamedOnCommandLine | FoundInDirectory
+data Origin = NamedOnCommandLine | FoundInDirectory | CouldNotList String
   deriving stock (Eq)
 
 data Contents = Unreadable String | SkippedBinary | Contents Text
@@ -132,21 +131,23 @@ expand path = do
   isDir <- if path == "-" then pure False else doesDirectoryExist path
   if isDir then walk path else pure [Input path NamedOnCommandLine]
   where
-    walk dir = do
-      names <- sort . filter (not . ("." `isPrefixOf`)) <$> listDirectory dir
-      fmap concat . forM names $ \name -> do
-        let p = dir </> name
-        isDir <- doesDirectoryExist p
-        isLink <- pathIsSymbolicLink p
-        if
-          | isDir && isLink -> pure []
-          | isDir -> walk p
-          | otherwise -> pure [Input p FoundInDirectory]
+    walk dir =
+      try (listDirectory dir) >>= \case
+        Left (e :: IOException) -> pure [Input dir (CouldNotList (show e))]
+        Right listed -> fmap concat . forM (sort (filter (not . ("." `isPrefixOf`)) listed)) $ \name -> do
+          let p = dir </> name
+          kind <- try ((,) <$> doesDirectoryExist p <*> pathIsSymbolicLink p)
+          case kind of
+            Left (e :: IOException) -> pure [Input p (CouldNotList (show e))]
+            Right (True, True) -> pure []
+            Right (True, False) -> walk p
+            Right _ -> pure [Input p FoundInDirectory]
 
 -- | a binary file found in a directory can't be a license text, so it's
 -- skipped. license files aren't always UTF-8, and a lone Latin-1 byte
 -- shouldn't stop the rest of the file from matching
 readInput :: Input -> IO Contents
+readInput Input {inOrigin = CouldNotList err} = pure (Unreadable err)
 readInput Input {..} = do
   r <- try (if inPath == "-" then BS.getContents else BS.readFile inPath)
   pure $ case r of
@@ -157,8 +158,9 @@ readInput Input {..} = do
 
 useUtf8Everywhere :: IO ()
 useUtf8Everywhere = do
-  mapM_ ($ utf8) [setLocaleEncoding, setFileSystemEncoding, setForeignEncoding]
-  mapM_ (`hSetEncoding` utf8) [stdout, stderr]
+  utf8Roundtrip <- mkTextEncoding "UTF-8//ROUNDTRIP"
+  mapM_ ($ utf8Roundtrip) [setLocaleEncoding, setFileSystemEncoding, setForeignEncoding]
+  mapM_ (`hSetEncoding` utf8Roundtrip) [stdout, stderr]
 
 usageError :: String -> IO a
 usageError msg = hPutStrLn stderr ("tavro: " <> msg) >> exitWith exitUsage
@@ -171,7 +173,7 @@ main = do
       defaultPrefs
       ( info
           (optsP <**> helper <**> simpleVersioner ("tavro " <> showVersion version))
-          (fullDesc <> progDesc "Identify SPDX licenses by their text, following the SPDX license matching guidelines" <> footer "exit status: 0 when every file matched, 1 when one didn't, 2 on errors")
+          (fullDesc <> failureCode 2 <> progDesc "Identify SPDX licenses by their text, following the SPDX license matching guidelines" <> footer "exit status: 0 when every file matched, 1 when one didn't, 2 on errors")
       )
   let CabalOpts {..} = optCabal
       tool = case optAction of
@@ -298,16 +300,18 @@ projectLicenses tool opts ll fmt CabalOpts {..} dir = do
   when (null (tDbs toolchain)) $
     hPutStrLn stderr "tavro: found no package databases, so only the project's own packages have licenses. see --package-db"
   licenses <- gatherLicenses toolchain packages
-  let known = Set.fromList (map eId (llEntries ll))
   judged <- forM licenses $ \pl -> do
     identified <- identifyLicenseFiles opts ll (plFiles pl)
-    let v = judge known pl identified
+    let v = judge (idsFromEntries (llEntries ll)) pl identified
     forM_ (vNotes v) $ \note ->
       hPutStrLn stderr ("tavro: " <> T.unpack (pName (vPackage v) <> "-" <> pVersion (vPackage v) <> ": " <> note))
     pure (v, plDeclared pl, plFiles pl)
   case fmt of
     Json -> LBS.putStr (renderCabalJson (llVersion ll) judged)
-    Text -> TIO.putStr (renderCabal coFormat [v | (v, _, _) <- judged])
+    Text -> do
+      let verdicts = [v | (v, _, _) <- judged]
+      when (coFormat == Preamble) $ refuseUnlicensed (\p -> pName p <> "-" <> pVersion p) verdicts
+      TIO.putStr (renderCabal coFormat verdicts)
 
 submoduleLicenses :: Options -> LicenseList -> Format -> CabalFormat -> FilePath -> IO ()
 submoduleLicenses opts ll fmt cfmt dir = do
@@ -319,15 +323,25 @@ submoduleLicenses opts ll fmt cfmt dir = do
   judged <- forM subs $ \sub -> do
     files <- submoduleLicenseFiles (dir </> sPath sub)
     identified <- identifyLicenseFiles opts ll files
-    let v = judgeSubmodule sub identified
+    let v = judgeSubmodule (idsFromEntries (llEntries ll)) sub identified
     forM_ (vNotes v) $ \note ->
       hPutStrLn stderr ("tavro: " <> sPath sub <> ": " <> T.unpack note)
     pure (v, map (makeRelativeTo dir) files)
   case fmt of
     Json -> LBS.putStr (renderSubmodulesJson (llVersion ll) judged missing)
-    Text -> unless (null judged) $ TIO.putStr (renderSubmodules cfmt (map fst judged))
+    Text -> unless (null judged) $ do
+      when (cfmt == Preamble) $ refuseUnlicensed pName (map fst judged)
+      TIO.putStr (renderSubmodules cfmt (map fst judged))
   where
     makeRelativeTo base path = fromMaybe path (stripPrefix (addTrailingPathSeparator base) path)
+
+refuseUnlicensed :: (Package -> Text) -> [Verdict] -> IO ()
+refuseUnlicensed label verdicts =
+  case [label (vPackage v) <> " (" <> vExpression v <> ")" | v <- verdicts, hasNoLicense (vExpression v)] of
+    [] -> pure ()
+    unlicensed -> do
+      hPutStrLn stderr ("tavro: no License: tag without a license for " <> T.unpack (T.intercalate ", " unlicensed))
+      exitWith exitNoMatch
 
 identifyLicenseFiles :: Options -> LicenseList -> [FilePath] -> IO [(FilePath, [[Text]])]
 identifyLicenseFiles opts ll files = fmap catMaybes . forM files $ \f -> do

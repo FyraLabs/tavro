@@ -103,7 +103,7 @@ renderVerdicts label fmt vs = case fmt of
   Preamble -> T.intercalate " AND " (map bracket expressions) <> "\n"
   where
     expressions = nubOrd (sort (map vExpression vs))
-    bracket e = if T.any (== ' ') e then "(" <> e <> ")" else e
+    bracket e = if any (`elem` ["AND", "OR"]) (T.words e) then "(" <> e <> ")" else e
 
 renderCabalJson :: Text -> [(Verdict, Maybe Text, [FilePath])] -> LBS.ByteString
 renderCabalJson version vs =

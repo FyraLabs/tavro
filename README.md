@@ -62,7 +62,14 @@ if a package declares something that isn't SPDX (like `OtherLicense`),
 tavro goes by its license file instead. it won't guess between things the
 text can't tell apart though, like `MIT OR Apache-2.0` vs
 `MIT AND Apache-2.0` or `GPL-2.0-only` vs `GPL-2.0-or-later`. it keeps the
-declared license and leaves a note
+declared license and leaves a note. a declared license that isn't SPDX comes
+out as a `LicenseRef-`, the same way Cabal converts it (`OtherLicense` is
+`LicenseRef-OtherLicense`, `AllRightsReserved` is `NONE`), and deprecated
+ids like `GPL-2.0+` turn into `GPL-2.0-or-later`
+
+`--preamble` always prints a valid SPDX expression. if a package has no
+license at all (`NONE` or `NOASSERTION`), there's nothing honest to put in
+`License:`, so it says which ones on stderr and exits 1
 
 ### stack
 
@@ -116,8 +123,10 @@ with a note on stderr
 submodules don't declare a license anywhere so the files are all tavro has
 to go on. one with both `LICENSE-MIT` and `LICENSE-APACHE` comes out as
 `Apache-2.0 AND MIT`, with a note that it's probably dual licensed and
-should be `OR`. no license file, or text that matches more than one
-license, comes out as `NOASSERTION`
+should be `OR`. a license exception goes with its license, so LLVM's
+`LICENSE.TXT` is `Apache-2.0 WITH LLVM-exception`. no license file, text
+that matches more than one license, or an exception that could go with
+more than one license, comes out as `NOASSERTION`
 
 ## how it matches
 

@@ -21,7 +21,7 @@ module Tavro.Regex
   )
 where
 
-import Data.Char (chr, isAlphaNum, isDigit, isHexDigit, toLower, toUpper)
+import Data.Char (chr, isAlphaNum, isDigit, isHexDigit, isSpace, toLower, toUpper)
 import Data.IntSet (IntSet)
 import Data.IntSet qualified as IS
 import Data.List qualified as L
@@ -228,6 +228,7 @@ parseAtom s = case s of
   '\\' : rest -> do
     (e, rest') <- parseEscape rest
     pure (escapeNode e, rest')
+  ' ' : rest -> pure (Repeat 1 Nothing (One isSpace), dropWhile (== ' ') rest)
   c : rest -> pure (One (literal c), rest)
   [] -> Left "unexpected end"
   where
@@ -281,7 +282,7 @@ parseClass s0 = do
         r -> (False, r)
   (preds, rest) <- items True s1
   let p c = any ($ c) preds
-  pure (One (ignoringCase (if negated then not . p else p)), rest)
+  pure (One (if negated then not . ignoringCase p else ignoringCase p), rest)
   where
     -- a ] right after [ or [^ is a literal
     items first s = case s of

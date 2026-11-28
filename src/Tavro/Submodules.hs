@@ -23,6 +23,7 @@ import System.Exit (ExitCode (..))
 import System.FilePath (takeFileName, (</>))
 import System.Process (readProcessWithExitCode)
 import Tavro.Cabal (Package (..), Verdict (..), licenseFilesIn)
+import Tavro.Spdx (FromText (..), Ids, fromFiles)
 
 data Submodule = Submodule
   { sPath :: FilePath,
@@ -78,18 +79,14 @@ submodulePackage Submodule {..} =
       pSrcPath = Just sPath
     }
 
-judgeSubmodule :: Submodule -> [(FilePath, [[Text]])] -> Verdict
-judgeSubmodule sub identified = case groups of
-  []
+judgeSubmodule :: Ids -> Submodule -> [(FilePath, [[Text]])] -> Verdict
+judgeSubmodule ids sub identified = case fromFiles ids identified of
+  NoText
     | null identified -> verdict "NOASSERTION" ["has no license file at its top"]
     | otherwise -> verdict "NOASSERTION" [files <> " doesn't read as any license"]
-  _
-    | all ((== 1) . length) groups ->
-        let ids = nubOrd (sort (concat groups))
-         in verdict (T.intercalate " AND " ids) [dualLicenseNote ids | length ids > 1]
-    | otherwise -> verdict "NOASSERTION" [files <> " reads as " <> T.intercalate ", " (map (T.intercalate " or ") groups) <> ", so check the source headers"]
+  Unclear why -> verdict "NOASSERTION" [files <> " " <> why <> ", so check the source headers"]
+  Reads pieces -> verdict (T.intercalate " AND " pieces) [dualLicenseNote pieces | length pieces > 1]
   where
     verdict expr = Verdict (submodulePackage sub) expr
-    groups = nubOrd (concatMap snd identified)
     files = T.intercalate ", " (map (T.pack . takeFileName . fst) identified)
-    dualLicenseNote ids = files <> " read as " <> T.intercalate ", " ids <> ". if it's dual licensed, that's OR, not AND"
+    dualLicenseNote pieces = files <> " read as " <> T.intercalate ", " pieces <> ". if it's dual licensed, that's OR, not AND"

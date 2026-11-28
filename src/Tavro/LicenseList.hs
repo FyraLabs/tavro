@@ -15,6 +15,7 @@ module Tavro.LicenseList
 where
 
 import Control.Applicative ((<|>))
+import Control.Exception (IOException, try)
 import Control.Monad (filterM, forM)
 import Data.Aeson (FromJSON (..), eitherDecodeStrict, withObject, (.!=), (.:), (.:?))
 import Data.ByteString (ByteString)
@@ -134,22 +135,26 @@ embedded =
 -- | a license-list-data checkout or release, or a directory laid out like
 -- this package's data/
 fromDirectory :: FilePath -> IO (Either String LicenseList)
-fromDirectory dir = do
-  jsonDir <- filterM (\d -> doesFileExist (d </> "licenses.json")) [dir </> "json", dir]
-  hasTemplates <- doesDirectoryExist (dir </> "template")
-  case jsonDir of
-    j : _ | hasTemplates -> do
-      lic <- BS.readFile (j </> "licenses.json")
-      exc <- BS.readFile (j </> "exceptions.json")
-      templates <- readTemplates (dir </> "template")
-      hasHeaders <- doesDirectoryExist (dir </> "header")
-      headers <-
-        if hasHeaders
-          then readTemplates (dir </> "header")
-          else headersFromDetails (j </> "details")
-      pure (fromParts lic exc templates headers)
-    _ -> pure (Left (dir <> " has no licenses.json and template/ directory"))
+fromDirectory dir = either (\(e :: IOException) -> Left (show e)) id <$> try load
   where
+    load = do
+      jsonDir <- filterM (\d -> doesFileExist (d </> "licenses.json")) [dir </> "json", dir]
+      hasTemplates <- doesDirectoryExist (dir </> "template")
+      case jsonDir of
+        j : _ | hasTemplates -> do
+          lic <- BS.readFile (j </> "licenses.json")
+          exc <- BS.readFile (j </> "exceptions.json")
+          templates <- readTemplates (dir </> "template")
+          hasHeaders <- doesDirectoryExist (dir </> "header")
+          headers <-
+            if hasHeaders
+              then readTemplates (dir </> "header")
+              else headersFromDetails (j </> "details")
+          pure $
+            if null templates
+              then Left (dir </> "template" <> " has no .template.txt files")
+              else fromParts lic exc templates headers
+        _ -> pure (Left (dir <> " has no licenses.json and template/ directory"))
     readTemplates d = do
       names <- filter (".template.txt" `isSuffixOf`) <$> listDirectory d
       mapM (\n -> (,) n <$> BS.readFile (d </> n)) names

@@ -24,7 +24,6 @@ module Tavro.Cabal
     PackageLicense (..),
     Verdict (..),
     judge,
-    legacyLicense,
     isLicenseFile,
     licenseFilesIn,
     confFields,
@@ -33,13 +32,13 @@ module Tavro.Cabal
 where
 
 import Control.Exception (IOException, try)
-import Control.Monad (filterM, forM)
+import Control.Monad (filterM, forM, mfilter)
 import Data.Aeson (FromJSON (..), Value, eitherDecodeStrict, withObject, (.!=), (.:), (.:?))
 import Data.ByteString qualified as BS
 import Data.ByteString.Lazy qualified as LBS
 import Data.Char (isSpace, toLower)
 import Data.Containers.ListUtils (nubOrd)
-import Data.List (isInfixOf, isPrefixOf, sort)
+import Data.List (intersect, isInfixOf, isPrefixOf, sort, sortOn)
 import Data.Map.Strict qualified as Map
 import Data.Maybe (catMaybes, fromMaybe, listToMaybe, mapMaybe)
 import Data.Set qualified as Set
@@ -52,6 +51,7 @@ import System.Environment (lookupEnv)
 import System.Exit (ExitCode (..))
 import System.FilePath (takeDirectory, takeExtension, takeFileName, (</>))
 import System.Process (readProcessWithExitCode)
+import Tavro.Spdx (Declared (..), FromText (..), Ids, describeGroups, expressionIds, fromFiles, readDeclared)
 
 -- | one unit of the install plan: a component of a package, or a whole
 -- package when cabal builds it in one go (build-type Custom)
@@ -88,14 +88,12 @@ instance FromJSON Unit where
 
 data Plan = Plan
   { planCompiler :: Text,
-    -- | the abi tag cabal names the store directory after
-    planAbi :: Maybe Text,
     planUnits :: [Unit]
   }
 
 instance FromJSON Plan where
   parseJSON = withObject "plan.json" $ \o ->
-    Plan <$> o .: "compiler-id" <*> o .:? "compiler-abi" <*> o .: "install-plan"
+    Plan <$> o .: "compiler-id" <*> o .: "install-plan"
 
 readPlan :: FilePath -> IO (Either String Plan)
 readPlan path = do
@@ -193,14 +191,20 @@ findToolchain :: [FilePath] -> Plan -> IO Toolchain
 findToolchain extraDbs plan = do
   stores <- storeDirs
   let compiler = T.unpack (planCompiler plan)
-      tagged = maybe [] (\abi -> [compiler <> "-" <> T.unpack abi]) (planAbi plan)
-  storeDbs <- filterM doesDirectoryExist [s </> d </> "package.db" | s <- stores, d <- tagged <> [compiler]]
+  storeDbs <- nubOrd . concat <$> mapM (compilerDbs compiler) stores
   libdir <- ghcLibdir compiler
   globalDb <- maybe (pure []) (\l -> filterM doesDirectoryExist [l </> "package.conf.d"]) libdir
   docs <- maybe (pure []) ghcDocDirsNear libdir
   index <- listToMaybe <$> (indexCandidates >>= filterM doesFileExist)
-  pure Toolchain {tDbs = extraDbs <> take 1 storeDbs <> globalDb, tGhcDocs = docs, tIndex = index}
+  pure Toolchain {tDbs = extraDbs <> storeDbs <> globalDb, tGhcDocs = docs, tIndex = index}
   where
+    compilerDbs compiler store = do
+      listed <- try (listDirectory store)
+      let names = case listed of
+            Left (_ :: IOException) -> []
+            Right ns -> ns
+          forCompiler = sortOn (== compiler) [n | n <- names, n == compiler || (compiler <> "-") `isPrefixOf` n]
+      filterM doesDirectoryExist [store </> n </> "package.db" | n <- forCompiler]
     indexCandidates = do
       fromCabal <- run "cabal" ["path", "--remote-repo-cache"]
       cabalDir <- lookupEnv "CABAL_DIR"
@@ -385,24 +389,6 @@ startsWithSpace = maybe False (isSpace . fst) . T.uncons
 readText :: FilePath -> IO Text
 readText path = TE.decodeUtf8With lenientDecode <$> BS.readFile path
 
--- | Cabal's pre-SPDX license names, as Cabal itself converts them.
--- PublicDomain, AllRightsReserved, OtherLicense, and an unversioned GPL have
--- no SPDX id, so they're Nothing
-legacyLicense :: Text -> Maybe Text
-legacyLicense = \case
-  "BSD2" -> Just "BSD-2-Clause"
-  "BSD3" -> Just "BSD-3-Clause"
-  "BSD4" -> Just "BSD-4-Clause"
-  "GPL-2" -> Just "GPL-2.0-only"
-  "GPL-3" -> Just "GPL-3.0-only"
-  "LGPL-2" -> Just "LGPL-2.0-only"
-  "LGPL-2.1" -> Just "LGPL-2.1-only"
-  "LGPL-3" -> Just "LGPL-3.0-only"
-  "AGPL-3" -> Just "AGPL-3.0-only"
-  "Apache-2" -> Just "Apache-2.0"
-  "MPL-2" -> Just "MPL-2.0"
-  _ -> Nothing
-
 data Verdict = Verdict
   { vPackage :: Package,
     vExpression :: Text,
@@ -414,38 +400,24 @@ data Verdict = Verdict
 -- files were identified as (each file's groups of ids that matched the
 -- same text, more than one when the text can't tell them apart, like
 -- GPL-2.0-only and GPL-2.0-or-later)
-judge :: Set.Set Text -> PackageLicense -> [(FilePath, [[Text]])] -> Verdict
-judge known PackageLicense {..} identified =
-  case usable of
-    Just expr
-      | not (null fromText) && Set.null (Set.fromList (expressionIds expr) `Set.intersection` Set.fromList (concat fromText)) ->
-          verdict expr ["declares " <> expr <> ", but " <> files <> " " <> readsAs]
-      | otherwise -> verdict expr []
-    Nothing -> case fromText of
-      [] -> verdict (fromMaybe "NOASSERTION" plDeclared) [declaredNote <> ", and no license file says otherwise"]
-      groups
-        | all ((== 1) . length) groups ->
-            verdict (T.intercalate " AND " (nubOrd (sort (concat groups)))) [declaredNote <> ", so this is from " <> files]
-        | otherwise ->
-            verdict (fromMaybe "NOASSERTION" plDeclared) [declaredNote <> ", and " <> files <> " " <> readsAs]
+judge :: Ids -> PackageLicense -> [(FilePath, [[Text]])] -> Verdict
+judge ids PackageLicense {..} identified = case declared of
+  Just (Spdx expr)
+    | not (null textIds) && null (expressionIds expr `intersect` textIds) ->
+        verdict expr ["declares " <> expr <> ", but " <> files <> " " <> describeGroups groups]
+    | otherwise -> verdict expr []
+  _ -> case fromFiles ids identified of
+    NoText -> verdict fallback [declaredNote <> ", and no license file says otherwise"]
+    Reads pieces -> verdict (T.intercalate " AND " pieces) [declaredNote <> ", so this is from " <> files]
+    Unclear why -> verdict fallback [declaredNote <> ", and " <> files <> " " <> why]
   where
     verdict expr notes = Verdict plPackage expr notes
-    declared = T.strip <$> plDeclared
-    usable =
-      declared >>= \d -> case legacyLicense d of
-        Just spdx -> Just spdx
-        Nothing | all (`Set.member` known) (expressionIds d) && not (null (expressionIds d)) -> Just d
-        _ -> Nothing
-    declaredNote = maybe "declares no license" (\d -> "declares " <> d <> ", which isn't an SPDX license") declared
-    fromText = nubOrd (concatMap snd identified)
+    stated = mfilter (not . T.null) (T.strip <$> plDeclared)
+    declared = readDeclared ids <$> stated
+    fallback = case declared of
+      Just (NotSpdx e) -> e
+      _ -> "NOASSERTION"
+    declaredNote = maybe "declares no license" (\d -> "declares " <> d <> ", which isn't an SPDX license") stated
+    groups = nubOrd (concatMap snd identified)
+    textIds = concat groups
     files = T.intercalate ", " (map (T.pack . takeFileName . fst) identified)
-    readsAs = "reads as " <> T.intercalate ", " (map (T.intercalate " or ") fromText)
-
--- | the ids in an SPDX expression: everything but operators and brackets,
--- with an or-later + dropped
-expressionIds :: Text -> [Text]
-expressionIds =
-  map (\t -> fromMaybe t (T.stripSuffix "+" t))
-    . filter (`notElem` ["AND", "OR", "WITH", "and", "or", "with"])
-    . T.words
-    . T.map (\c -> if c == '(' || c == ')' then ' ' else c)

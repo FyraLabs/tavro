@@ -5,7 +5,6 @@ import Data.Aeson (eitherDecode)
 import Data.ByteString qualified as BS
 import Data.ByteString.Lazy.Char8 qualified as LBS8
 import Data.IntSet qualified as IS
-import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
@@ -18,6 +17,7 @@ import Tavro.Identify
 import Tavro.LicenseList
 import Tavro.Match
 import Tavro.Regex qualified as Re
+import Tavro.Spdx
 import Tavro.Stack
 import Tavro.Submodules
 import Tavro.Template
@@ -56,6 +56,9 @@ isInfixOf' needle = T.isInfixOf (T.pack needle) . T.pack
 readText :: FilePath -> IO Text
 readText path = TE.decodeUtf8With lenientDecode <$> BS.readFile path
 
+spdxIds :: Ids
+spdxIds = idsFromEntries (llEntries embedded)
+
 main :: IO ()
 main = hspec $ do
   describe "Regex" $ do
@@ -67,6 +70,11 @@ main = hspec $ do
       ends ".+" "abc" `shouldBe` [1, 2, 3]
     it "handles \\s and groups" $
       fullMatch "this\\s+software\\s+and" "this  software\nand" `shouldBe` True
+    it "lets a space match any run of whitespace" $ do
+      fullMatch "SOFTWARE IS|MATERIALS ARE" "software\n   is" `shouldBe` True
+      fullMatch "a b" "a\t\tb" `shouldBe` True
+    it "keeps case-insensitive negated classes negated" $
+      fullMatch "[^a]" "A" `shouldBe` False
     it "handles optional groups" $
       ends "(([0-9]+)\\.([0-9]+))?" "1.2" `shouldBe` [0, 3]
     it "handles classes with ranges and escapes" $
@@ -102,6 +110,8 @@ main = hspec $ do
     it "keeps offsets into the original text" $
       property $
         \(ASCIIString s) -> T.length (prepare (T.pack s)) === length s
+    it "ignores a byte order mark" $
+      keys "\xFEFFPermission granted" `shouldBe` keys "Permission granted"
     it "splits punctuation into tokens of its own" $
       keys "a,b." `shouldBe` ["a", ",", "b", "."]
 
@@ -159,6 +169,10 @@ main = hspec $ do
       let header = "// Licensed under the Apache License, Version 2.0 (the \"License\");\n"
       let src = "#include <stdio.h>\n" <> header <> "int main(void) { return 0; }\n"
       ids (identify defaultOptions embedded (apache <> "\n" <> src)) `shouldContain` ["Apache-2.0"]
+    it "matches a license with a byte order mark and rewrapped lines" $ do
+      mit <- readText "test/fixtures/text/MIT.txt"
+      let rewrapped = T.replace "SOFTWARE IS" "SOFTWARE\nIS" mit
+      ids (identify defaultOptions embedded ("\xFEFF" <> rewrapped)) `shouldBe` ["MIT"]
     it "finds nothing in text that isn't a license" $
       ids (identify defaultOptions embedded "hello, this is a readme\n") `shouldBe` []
 
@@ -198,13 +212,13 @@ main = hspec $ do
     it "knows Cabal's old license names" $ do
       legacyLicense "BSD3" `shouldBe` Just "BSD-3-Clause"
       legacyLicense "GPL-3" `shouldBe` Just "GPL-3.0-only"
+      legacyLicense "AllRightsReserved" `shouldBe` Just "NONE"
       legacyLicense "OtherLicense" `shouldBe` Nothing
     it "spots license files" $ do
       map isLicenseFile ["LICENSE", "LICENSE-MIT", "COPYING.LIB", "mit-license.txt", "README.md", "Setup.hs"]
         `shouldBe` [True, True, True, True, False, False]
     let pkg = Package "p" "1.0" False ["p-1.0"] Nothing
-        known = Set.fromList ["MIT", "BSD-2-Clause", "BSD-3-Clause", "GPL-2.0-only", "GPL-2.0-or-later"]
-        judged declared files = judge known (PackageLicense pkg declared (map fst files)) files
+        judged declared files = judge spdxIds (PackageLicense pkg declared (map fst files)) files
     it "reports the declared license" $
       vExpression (judged (Just "MIT") [("LICENSE", [["MIT"]])]) `shouldBe` "MIT"
     it "warns when the license file says something else" $
@@ -214,7 +228,18 @@ main = hspec $ do
     it "converts old license names" $
       vExpression (judged (Just "BSD3") []) `shouldBe` "BSD-3-Clause"
     it "won't pick between texts that read the same" $
-      vExpression (judged (Just "OtherLicense") [("COPYING", [["GPL-2.0-only", "GPL-2.0-or-later"]])]) `shouldBe` "OtherLicense"
+      vExpression (judged (Just "OtherLicense") [("COPYING", [["GPL-2.0-only", "GPL-2.0-or-later"]])]) `shouldBe` "LicenseRef-OtherLicense"
+    it "turns names that aren't SPDX into LicenseRefs, like Cabal" $ do
+      vExpression (judged (Just "PublicDomain") []) `shouldBe` "LicenseRef-PublicDomain"
+      vExpression (judged (Just "LGPL-2") []) `shouldBe` "LicenseRef-LGPL-2"
+      vExpression (judged (Just "AllRightsReserved") []) `shouldBe` "NONE"
+      vExpression (judged Nothing []) `shouldBe` "NOASSERTION"
+    it "replaces deprecated GNU ids" $ do
+      let v = judged (Just "GPL-2.0+ OR GPL-3.0") [("COPYING", [["GPL-2.0-only", "GPL-2.0-or-later"]])]
+      vExpression v `shouldBe` "GPL-2.0-or-later OR GPL-3.0-only"
+      vNotes v `shouldBe` []
+    it "keeps an exception with its license" $
+      vExpression (judged (Just "OtherLicense") [("LICENSE", [["Apache-2.0"], ["LLVM-exception"]])]) `shouldBe` "Apache-2.0 WITH LLVM-exception"
 
   describe "Submodules" $ do
     it "parses git submodule status, nested and not checked out ones too" $
@@ -233,16 +258,23 @@ main = hspec $ do
                      ["vendor/missing"]
                    )
     let sub = Submodule "vendor/a" "1111"
+        judgeSub = judgeSubmodule spdxIds
     it "takes the license from the license file" $
-      vExpression (judgeSubmodule sub [("LICENSE", [["MIT"]])]) `shouldBe` "MIT"
+      vExpression (judgeSub sub [("LICENSE", [["MIT"]])]) `shouldBe` "MIT"
     it "joins several license files with AND, and notes it might be OR" $ do
-      let v = judgeSubmodule sub [("LICENSE-MIT", [["MIT"]]), ("LICENSE-APACHE", [["Apache-2.0"]])]
+      let v = judgeSub sub [("LICENSE-MIT", [["MIT"]]), ("LICENSE-APACHE", [["Apache-2.0"]])]
       vExpression v `shouldBe` "Apache-2.0 AND MIT"
       vNotes v `shouldSatisfy` (not . null)
+    it "puts an exception after its license with WITH" $ do
+      vExpression (judgeSub sub [("LICENSE.TXT", [["Apache-2.0"], ["LLVM-exception"]])]) `shouldBe` "Apache-2.0 WITH LLVM-exception"
+      vExpression (judgeSub sub [("LICENSES/Apache-2.0.txt", [["Apache-2.0"]]), ("LICENSES/LLVM-exception.txt", [["LLVM-exception"]])])
+        `shouldBe` "Apache-2.0 WITH LLVM-exception"
+    it "doesn't guess which license an exception goes with" $
+      vExpression (judgeSub sub [("LICENSE", [["Apache-2.0"], ["MIT"], ["LLVM-exception"]])]) `shouldBe` "NOASSERTION"
     it "doesn't guess between licenses the text can't tell apart" $
-      vExpression (judgeSubmodule sub [("COPYING", [["GPL-2.0-only", "GPL-2.0-or-later"]])]) `shouldBe` "NOASSERTION"
+      vExpression (judgeSub sub [("COPYING", [["GPL-2.0-only", "GPL-2.0-or-later"]])]) `shouldBe` "NOASSERTION"
     it "says when there's no license file" $ do
-      let v = judgeSubmodule sub []
+      let v = judgeSub sub []
       vExpression v `shouldBe` "NOASSERTION"
       vNotes v `shouldSatisfy` (not . null)
 

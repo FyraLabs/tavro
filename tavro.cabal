@@ -70,6 +70,7 @@ common modules
     Tavro.Match
     Tavro.Regex
     Tavro.Report
+    Tavro.Spdx
     Tavro.Stack
     Tavro.Submodules
     Tavro.Template
