@@ -24,6 +24,9 @@ jobs:
     environment: hackage
     container:
       image: ghcr.io/terrapkg/builder:f45
+    env:
+      LANG: C.UTF-8
+      LC_ALL: C.UTF-8
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
