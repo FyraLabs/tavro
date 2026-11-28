@@ -1,8 +1,10 @@
+glob_matcher: doublestar
+
 pre-commit:
   parallel: true
   jobs:
     - name: ormolu
-      glob: "*.hs"
+      glob: "**/*.hs"
       run: ormolu --mode inplace {staged_files}
       stage_fixed: true
 
@@ -13,4 +15,10 @@ pre-commit:
 pre-push:
   jobs:
     - name: build and test
+      glob:
+        - "**/*.hs"
+        - "*.cabal"
+        - cabal.project
+        - "data/**"
+        - "test/fixtures/**"
       run: cabal test all --ghc-options=-Werror --builddir=dist-newstyle/lefthook --test-show-details=failures
