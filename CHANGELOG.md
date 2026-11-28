@@ -1,0 +1,21 @@
+# changelog
+
+## 0.1.0.0
+
+first release.
+
+- matches files against the SPDX license list's templates, following the
+  SPDX license matching guidelines and Spdx-Java-Library
+- whole-file matches, licenses inside a file, and standard license headers
+  in source files, with the lines they're on
+- `--explain` says where a file stops matching a license
+- text and json output, directories walked, binary files skipped
+- license list 3.29.0 built in, `--data` for a license-list-data checkout
+- `--cabal` lists the licenses of the Hackage packages a cabal project links
+  into its executables, from its build plan, with `--summary` and
+  `--preamble` shaped like Terra's `%cargo_license_summary_online` and
+  `%cargo_license_preamble_online`. license files are checked against the
+  declared licenses. `rpm/macros.tavro` has `%cabal_license_online` and
+  friends
+- `--stack` does the same for stack projects, from `stack ls dependencies`,
+  following installed libraries through the package databases

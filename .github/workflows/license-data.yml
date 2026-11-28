@@ -1,0 +1,57 @@
+name: License data
+
+on:
+  schedule:
+    - cron: "17 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: license-data
+  cancel-in-progress: false
+
+jobs:
+  update:
+    name: update license list data
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Fetch the latest license-list-data release
+        id: fetch
+        run: |
+          scripts/fetch-license-data.sh
+          echo "version=$(cat data/VERSION)" >> "$GITHUB_OUTPUT"
+
+      - name: Get a bot token
+        id: app
+        if: vars.BOT_APP_ID != ''
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ vars.BOT_APP_ID }}
+          private-key: ${{ secrets.BOT_APP_PRIVATE_KEY }}
+
+      - name: Open or update the pull request
+        uses: peter-evans/create-pull-request@3ffccacd46053766916f087ce41d627c0b8cf2d1 # v8.1.3
+        with:
+          token: ${{ steps.app.outputs.token || github.token }}
+          branch: bot/license-list-data
+          delete-branch: true
+          sign-commits: true
+          add-paths: |
+            data
+            test/fixtures/text
+          commit-message: "data: update SPDX license list to ${{ steps.fetch.outputs.version }}"
+          title: "data: update SPDX license list to ${{ steps.fetch.outputs.version }}"
+          body: |
+            Updates the embedded SPDX license list data to [${{ steps.fetch.outputs.version }}](https://github.com/spdx/license-list-data/releases/tag/${{ steps.fetch.outputs.version }}), fetched with `scripts/fetch-license-data.sh`.
+
+            The self-test checks every template against its reference text, so CI on this PR catches templates the matcher can't handle yet.
+          labels: dependencies

@@ -1,0 +1,94 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  format:
+    name: formatting
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/terrapkg/builder:f45
+    env:
+      ORMOLU_VERSION: "0.9.0.0"
+      ORMOLU_SHA256: "367eb4969986504cf171f71f91e24ea5d7d9d97c41701e8e6eef9b642fd0d201"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install ormolu
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "$ORMOLU_VERSION" --repo tweag/ormolu --pattern ormolu-x86_64-linux.zip --dir "$RUNNER_TEMP"
+          echo "$ORMOLU_SHA256  $RUNNER_TEMP/ormolu-x86_64-linux.zip" | sha256sum --check --strict
+          unzip -q -d "$RUNNER_TEMP/ormolu" "$RUNNER_TEMP/ormolu-x86_64-linux.zip"
+          echo "$RUNNER_TEMP/ormolu" >> "$GITHUB_PATH"
+
+      # fix locally with: ormolu --mode inplace $(git ls-files '*.hs')
+      - name: Check formatting
+        shell: bash
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          mapfile -d '' files < <(git ls-files -z '*.hs')
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "no Haskell files found, refusing to pass"
+            exit 1
+          fi
+          ormolu --mode check --check-idempotence "${files[@]}"
+
+  build:
+    name: build and test
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/terrapkg/builder:f45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install ghc and cabal
+        run: dnf5 -y -q install ghc cabal-install gmp-devel zlib-ng-compat-devel
+
+      - name: Configure
+        id: plan
+        run: |
+          cabal update
+          printf 'package tavro\n  ghc-options: -Werror\n' > cabal.project.local
+          cabal build all --enable-tests --dry-run
+          echo "plan=$(sha256sum dist-newstyle/cache/plan.json | cut -c1-16)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore cabal store
+        id: cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.local/state/cabal/store
+          key: hackage-${{ steps.plan.outputs.plan }}
+          restore-keys: hackage-
+
+      - name: Build dependencies
+        run: cabal build all --enable-tests --only-dependencies
+
+      - name: Save cabal store
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.local/state/cabal/store
+          key: ${{ steps.cache.outputs.cache-primary-key }}
+
+      - name: Build and test
+        run: |
+          cabal build all --enable-tests
+          cabal test all --test-show-details=failures
+
+      - name: Check the package
+        run: cabal check

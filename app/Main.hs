@@ -1,0 +1,325 @@
+{-# LANGUAGE ApplicativeDo #-}
+{-# LANGUAGE MultiWayIf #-}
+
+-- ApplicativeDo lets optsP use do-notation even though optparse's Parser
+-- is only an Applicative, not a Monad
+module Main (main) where
+
+import Control.Concurrent (forkIO, getNumCapabilities)
+import Control.Concurrent.MVar (modifyMVar, newEmptyMVar, newMVar, putMVar, takeMVar)
+import Control.Exception (IOException, evaluate, try)
+import Control.Monad (forM, forM_, replicateM_, unless, when)
+import Data.ByteString qualified as BS
+import Data.ByteString.Lazy qualified as LBS
+import Data.List (isPrefixOf, sort)
+import Data.Map.Strict qualified as Map
+import Data.Maybe (catMaybes, isNothing)
+import Data.Set qualified as Set
+import Data.Text (Text)
+import Data.Text qualified as T
+import Data.Text.Encoding qualified as TE
+import Data.Text.Encoding.Error (lenientDecode)
+import Data.Text.IO qualified as TIO
+import Data.Version (showVersion)
+import GHC.IO.Encoding (setFileSystemEncoding, setForeignEncoding, setLocaleEncoding, utf8)
+import Options.Applicative
+import Paths_tavro (version)
+import System.Directory (doesDirectoryExist, listDirectory, pathIsSymbolicLink)
+import System.Exit (ExitCode (..), exitWith)
+import System.FilePath ((</>))
+import System.IO (hIsTerminalDevice, hPutStrLn, hSetEncoding, stderr, stdin, stdout)
+import Tavro.Cabal
+import Tavro.Identify
+import Tavro.LicenseList
+import Tavro.Match (matcherWarnings)
+import Tavro.Report
+import Tavro.Stack
+
+exitNoMatch, exitUsage :: ExitCode
+exitNoMatch = ExitFailure 1
+exitUsage = ExitFailure 2
+
+data Action
+  = Identify [FilePath]
+  | Explain Text [FilePath]
+  | List
+  | Project Tool FilePath
+
+data Tool = CabalTool | StackTool
+
+data CabalOpts = CabalOpts
+  { coComponents :: [Text],
+    coPackageDbs :: [FilePath],
+    coBuilddir :: FilePath,
+    coFormat :: CabalFormat,
+    coStackArgs :: [String],
+    coTests :: Bool
+  }
+
+data Opts = Opts
+  { optAction :: Action,
+    optSearch :: Search,
+    optDeprecated :: Bool,
+    optNoExceptions :: Bool,
+    optOnly :: [Text],
+    optData :: Maybe FilePath,
+    optFormat :: Format,
+    optCabal :: CabalOpts
+  }
+
+optsP :: Parser Opts
+optsP = do
+  optSearch <-
+    flag' WholeOnly (long "whole" <> short 'w' <> help "only report licenses that are the whole file, never ones found inside it")
+      <|> flag' Everything (long "inside" <> short 'i' <> help "also look for licenses inside the file when it's a license as a whole, like an exception after a GPL")
+      <|> pure Auto
+  optDeprecated <- switch (long "deprecated" <> help "match deprecated ids too, like GPL-2.0 next to GPL-2.0-only")
+  optNoExceptions <- switch (long "no-exceptions" <> help "leave out license exceptions")
+  optOnly <- many (strOption (long "license" <> short 'l' <> metavar "ID" <> help "only try this license, repeatable"))
+  optData <- optional (strOption (long "data" <> metavar "DIR" <> help "use a spdx/license-list-data checkout instead of the license list built in"))
+  optFormat <-
+    option (eitherReader format) (long "format" <> short 'f' <> metavar "FORMAT" <> help "text (default) or json")
+      <|> flag' Json (long "json" <> help "same as --format json")
+      <|> pure Text
+  list <- switch (long "list" <> help "list the license and exception ids that can be matched")
+  cabal <- switch (long "cabal" <> help "list the licenses of the Hackage packages linked into a cabal project's executables, like %cargo_license_online does for crates. FILE is the project directory, . by default, and it needs a build plan, from cabal build or cabal build --dry-run")
+  stack <- switch (long "stack" <> help "the same for a stack project, from stack ls dependencies")
+  coFormat <-
+    flag' Summary (long "summary" <> help "with --cabal or --stack, only the licenses, one per line, like %cargo_license_summary_online")
+      <|> flag' Preamble (long "preamble" <> help "with --cabal or --stack, the licenses joined with AND for a spec's License:, like %cargo_license_preamble_online")
+      <|> pure PerPackage
+  coComponents <- many (strOption (long "component" <> short 'c' <> metavar "NAME" <> help "with --cabal, look at this component, like exe:tavro, instead of every executable. repeatable"))
+  coPackageDbs <- many (strOption (long "package-db" <> metavar "DIR" <> help "with --cabal or --stack, also look for installed packages here first"))
+  coStackArgs <- many (strOption (long "stack-option" <> metavar "ARG" <> help "with --stack, pass this to stack, like --stack-option=--system-ghc. repeatable"))
+  coTests <- switch (long "test" <> help "with --stack, count the project's test suites too")
+  coBuilddir <- strOption (long "builddir" <> metavar "DIR" <> value "dist-newstyle" <> showDefault <> help "with --cabal, the project's build directory")
+  explainId <- optional (strOption (long "explain" <> metavar "ID" <> help "say where each FILE stops matching license ID"))
+  files <- many (strArgument (metavar "FILE..." <> help "files or directories to identify, - for stdin (the default)"))
+  pure Opts {optAction = pickAction list cabal stack explainId files, optCabal = CabalOpts {..}, ..}
+  where
+    pickAction list cabal stack explainId files
+      | list = List
+      | cabal = Project CabalTool (projectDir files)
+      | stack = Project StackTool (projectDir files)
+      | otherwise = maybe (Identify files) (`Explain` files) explainId
+    projectDir = \case
+      d : _ -> d
+      [] -> "."
+    format = \case
+      "text" -> Right Text
+      "json" -> Right Json
+      other -> Left ("unknown format " <> other <> ", expected text or json")
+
+data Input = Input
+  { inPath :: FilePath,
+    inOrigin :: Origin
+  }
+
+data Origin = NamedOnCommandLine | FoundInDirectory
+  deriving stock (Eq)
+
+data Contents = Unreadable String | SkippedBinary | Contents Text
+
+-- | a directory stands for the files under it. hidden files and
+-- directories are skipped, like .git, and so are symlinked directories,
+-- which could loop
+expand :: FilePath -> IO [Input]
+expand path = do
+  isDir <- if path == "-" then pure False else doesDirectoryExist path
+  if isDir then walk path else pure [Input path NamedOnCommandLine]
+  where
+    walk dir = do
+      names <- sort . filter (not . ("." `isPrefixOf`)) <$> listDirectory dir
+      fmap concat . forM names $ \name -> do
+        let p = dir </> name
+        isDir <- doesDirectoryExist p
+        isLink <- pathIsSymbolicLink p
+        if
+          | isDir && isLink -> pure []
+          | isDir -> walk p
+          | otherwise -> pure [Input p FoundInDirectory]
+
+-- | a binary file found in a directory can't be a license text, so it's
+-- skipped. license files aren't always UTF-8, and a lone Latin-1 byte
+-- shouldn't stop the rest of the file from matching
+readInput :: Input -> IO Contents
+readInput Input {..} = do
+  r <- try (if inPath == "-" then BS.getContents else BS.readFile inPath)
+  pure $ case r of
+    Left (e :: IOException) -> Unreadable (show e)
+    Right bytes
+      | inOrigin == FoundInDirectory && BS.elem 0 (BS.take 8000 bytes) -> SkippedBinary
+      | otherwise -> Contents (TE.decodeUtf8With lenientDecode bytes)
+
+useUtf8Everywhere :: IO ()
+useUtf8Everywhere = do
+  mapM_ ($ utf8) [setLocaleEncoding, setFileSystemEncoding, setForeignEncoding]
+  mapM_ (`hSetEncoding` utf8) [stdout, stderr]
+
+usageError :: String -> IO a
+usageError msg = hPutStrLn stderr ("tavro: " <> msg) >> exitWith exitUsage
+
+main :: IO ()
+main = do
+  useUtf8Everywhere
+  Opts {..} <-
+    customExecParser
+      defaultPrefs
+      ( info
+          (optsP <**> helper <**> simpleVersioner ("tavro " <> showVersion version))
+          (fullDesc <> progDesc "Identify SPDX licenses by their text, following the SPDX license matching guidelines" <> footer "exit status: 0 when every file matched, 1 when one didn't, 2 on errors")
+      )
+  let CabalOpts {..} = optCabal
+      tool = case optAction of
+        Project t _ -> Just t
+        _ -> Nothing
+      isStack = case tool of
+        Just StackTool -> True
+        _ -> False
+  when (isNothing tool && (coFormat /= PerPackage || not (null coComponents) || not (null coPackageDbs))) $
+    usageError "--summary, --preamble, --component and --package-db go with --cabal or --stack"
+  when (not isStack && (not (null coStackArgs) || coTests)) $
+    usageError "--stack-option and --test go with --stack"
+  when (isStack && not (null coComponents)) $
+    usageError "stack lists packages, not components, so --component goes with --cabal. --test counts the test suites"
+  stdinIsTty <- hIsTerminalDevice stdin
+  let noFiles = case optAction of
+        Identify [] -> True
+        Explain _ [] -> True
+        _ -> False
+  when (noFiles && stdinIsTty) $
+    usageError "give files or directories to identify, or pipe text in (see --help)"
+  ll <- case optData of
+    Nothing -> pure embedded
+    Just dir -> fromDirectory dir >>= either usageError pure
+  let opts =
+        Options
+          { oSearch = optSearch,
+            oDeprecated = optDeprecated,
+            oExceptions = not optNoExceptions,
+            oOnly = optOnly
+          }
+      known = map eId (llEntries ll)
+  forM_ optOnly $ \i ->
+    unless (i `elem` known) $ usageError (T.unpack i <> " isn't a license or exception id in license list " <> T.unpack (llVersion ll))
+  case optAction of
+    List -> forM_ (selectEntries opts ll) $ \e ->
+      TIO.putStrLn (eId e <> "\t" <> eName e)
+    Identify paths -> do
+      -- text goes out as files finish, so a big tree shows progress. json
+      -- is one document, so it waits for the end
+      (results, failed) <-
+        forEachInput
+          paths
+          (\path txt -> FileResult path (identify opts ll txt))
+          (length . frHits)
+          (\r -> when (optFormat == Text) $ TIO.putStr (renderText [r]))
+      when (optFormat == Json) $ LBS.putStr (render Json (llVersion ll) results)
+      finish (any (null . frHits) results, failed)
+    Explain lid paths -> do
+      entry <- case [e | e <- llEntries ll, eId e == lid] of
+        e : _ -> pure e
+        [] -> usageError (T.unpack lid <> " isn't a license or exception id in license list " <> T.unpack (llVersion ll))
+      forM_ (matcherWarnings (eMatcher entry)) $ \w ->
+        hPutStrLn stderr ("tavro: " <> T.unpack lid <> " template: " <> T.unpack w)
+      (verdicts, failed) <-
+        forEachInput
+          paths
+          (\path txt -> (path, explain entry txt))
+          (\(_, x) -> x `seq` 0)
+          (\(path, x) -> TIO.putStrLn (T.pack path <> ": " <> describe lid x))
+      finish (any ((/= Matches) . snd) verdicts, failed)
+    Project t dir -> projectLicenses t opts ll optFormat optCabal dir
+  where
+    finish (anyUnmatched, failed)
+      | failed = exitWith exitUsage
+      | anyUnmatched = exitWith exitNoMatch
+      | otherwise = pure ()
+
+-- | run a pure check over every input on a pool of workers, one per
+-- core, and emit the results in order as they're ready. a file that can't
+-- be read is reported and skipped, and the Bool says whether any were
+forEachInput :: [FilePath] -> (FilePath -> Text -> a) -> (a -> Int) -> (a -> IO ()) -> IO ([a], Bool)
+forEachInput paths check force emit = do
+  inputs <- concat <$> mapM expand (if null paths then ["-"] else paths)
+  slots <- mapM (const newEmptyMVar) inputs
+  queue <- newMVar (zip inputs slots)
+  workers <- getNumCapabilities
+  let worker =
+        modifyMVar queue (\case [] -> pure ([], Nothing); j : js -> pure (js, Just j)) >>= \case
+          Nothing -> pure ()
+          Just (input, slot) -> do
+            outcome <-
+              readInput input >>= \case
+                Unreadable err -> pure (Left (inPath input, err))
+                SkippedBinary -> pure (Right Nothing)
+                Contents txt -> do
+                  let r = check (inPath input) txt
+                  _ <- evaluate (force r)
+                  pure (Right (Just r))
+            putMVar slot outcome
+            worker
+  replicateM_ workers (forkIO worker)
+  outcomes <- forM slots $ \slot ->
+    takeMVar slot >>= \case
+      Left (path, err) -> do
+        hPutStrLn stderr ("tavro: can't read " <> path <> ": " <> err)
+        pure Nothing
+      Right r -> mapM_ emit r >> pure (Just r)
+  pure ([r | Just (Just r) <- outcomes], any null outcomes)
+
+-- | what %cargo_license_online and friends do for crates, for the
+-- Hackage packages a cabal or stack project links in. notes go to stderr,
+-- and like those macros, only real errors fail
+projectLicenses :: Tool -> Options -> LicenseList -> Format -> CabalOpts -> FilePath -> IO ()
+projectLicenses tool opts ll fmt CabalOpts {..} dir = do
+  (packages, toolchain) <- case tool of
+    CabalTool -> do
+      plan <- readPlan (dir </> coBuilddir </> "cache" </> "plan.json") >>= either usageError pure
+      units <- either usageError pure (linkedUnits coComponents plan)
+      toolchain <- findToolchain coPackageDbs plan
+      pure (packagesOf units, toolchain)
+    StackTool -> do
+      deps <- stackDependencies dir coStackArgs coTests >>= either usageError pure
+      toolchain <- stackToolchain dir coStackArgs >>= either usageError pure
+      let toolchain' = toolchain {tDbs = coPackageDbs <> tDbs toolchain}
+      packages <- stackPackages (tDbs toolchain') deps
+      pure (packages, toolchain')
+  when (null (tDbs toolchain)) $
+    hPutStrLn stderr "tavro: found no package databases, so only the project's own packages have licenses. see --package-db"
+  licenses <- gatherLicenses toolchain packages
+  let known = Set.fromList (map eId (llEntries ll))
+  judged <- forM licenses $ \pl -> do
+    identified <- forM (plFiles pl) $ \f -> do
+      r <- readInput (Input f FoundInDirectory)
+      pure $ case r of
+        Contents txt -> Just (f, indistinguishableIds (identify opts ll txt))
+        _ -> Nothing
+    let v = judge known pl (catMaybes identified)
+    forM_ (vNotes v) $ \note ->
+      hPutStrLn stderr ("tavro: " <> T.unpack (pName (vPackage v) <> "-" <> pVersion (vPackage v) <> ": " <> note))
+    pure (v, plDeclared pl, plFiles pl)
+  case fmt of
+    Json -> LBS.putStr (renderCabalJson (llVersion ll) judged)
+    Text -> TIO.putStr (renderCabal coFormat [v | (v, _, _) <- judged])
+  where
+    indistinguishableIds hits = Map.elems (Map.fromListWith (flip (<>)) [((hHow h, hSpan h), [eId (hEntry h)]) | h <- hits])
+
+describe :: Text -> Explanation -> Text
+describe lid = \case
+  Matches -> "matches " <> lid
+  MissingWords ws ->
+    "doesn't match "
+      <> lid
+      <> ", it's missing words the license needs: "
+      <> T.intercalate ", " (take 12 ws)
+      <> (if length ws > 12 then ", ..." else "")
+  Differs {..} ->
+    "doesn't match "
+      <> lid
+      <> " from line "
+      <> T.pack (show xLine)
+      <> "\n  expected: "
+      <> T.unwords xExpected
+      <> "\n  found:    "
+      <> xFound
