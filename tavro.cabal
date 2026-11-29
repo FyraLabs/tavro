@@ -1,6 +1,6 @@
 cabal-version:      3.0
 name:               tavro
-version:            0.1.0.2
+version:            0.1.0.3
 synopsis:           identify SPDX licenses by their text
 description:
   tavro tells which SPDX licenses and exceptions a file is, or has
@@ -9,8 +9,8 @@ description:
   matcher, and the license list is built in.
 
 category:           Distribution
-homepage:           https://github.com/terrapkg/tavro
-bug-reports:        https://github.com/terrapkg/tavro/issues
+homepage:           https://github.com/FyraLabs/tavro
+bug-reports:        https://github.com/FyraLabs/tavro/issues
 -- the license list data compiled into the binary is CC-BY-3.0, see data/LICENSE.
 -- Hackage rejects CC-BY-3.0 in this field, so it only names the code's license.
 license:            GPL-3.0-or-later
@@ -39,7 +39,7 @@ tested-with:        GHC ==9.10.3 || ==9.14.1
 
 source-repository head
   type:     git
-  location: https://github.com/terrapkg/tavro.git
+  location: https://github.com/FyraLabs/tavro.git
 
 common shared
   default-language:   GHC2021
