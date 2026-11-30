@@ -74,7 +74,9 @@ ids like `GPL-2.0+` turn into `GPL-2.0-or-later`
 
 `--preamble` always prints a valid SPDX expression. if a package has no
 license at all (`NONE` or `NOASSERTION`), there's nothing honest to put in
-`License:`, so it says which ones on stderr and exits 1
+`License:`, so it says which ones on stderr and exits 1. `--skip-unlicensed`
+leaves those out of the expression instead, still listing them on stderr, for
+when you'll fill them in by hand
 
 ### stack
 
@@ -120,7 +122,12 @@ and `--json` work like they do for `--cabal`
 git submodule update --init --recursive
 tavro --submodules                # MIT: vendor/foo, one line per submodule
 tavro --submodules --preamble     # Apache-2.0 AND ISC AND MIT, for License:
+tavro --submodules --no-nested    # only the checkout's own submodules
 ```
+
+GitHub and GitLab archives don't include a submodule's own submodules, so if
+you ship each submodule as an archive, the nested ones aren't in the source
+RPM. `--no-nested` skips them, and then they don't need to be checked out
 
 the submodules have to be checked out. anything that isn't gets skipped
 with a note on stderr

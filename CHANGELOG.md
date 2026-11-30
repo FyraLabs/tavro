@@ -1,5 +1,12 @@
 # changelog
 
+## 0.1.1.0 - 11/29/2026
+
+- `--no-nested` makes `--submodules` look only at the checkout's own
+  submodules, not the ones inside them
+- `--skip-unlicensed` makes `--preamble` leave out packages and submodules
+  without a license instead of failing, still listing them on stderr
+
 ## 0.1.0.0 - 11/27/2026
 
 first release.

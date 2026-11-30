@@ -2,6 +2,7 @@
 
 module Tavro.Submodules
   ( Submodule (..),
+    Nesting (..),
     parseSubmoduleStatus,
     listSubmodules,
     submoduleLicenseFiles,
@@ -31,9 +32,12 @@ data Submodule = Submodule
   }
   deriving stock (Eq, Show)
 
-listSubmodules :: FilePath -> IO (Either String ([Submodule], [FilePath]))
-listSubmodules dir = do
-  r <- try (readProcessWithExitCode "git" ["-C", dir, "submodule", "status", "--recursive"] "")
+data Nesting = TopLevel | Nested
+  deriving stock (Eq, Show)
+
+listSubmodules :: Nesting -> FilePath -> IO (Either String ([Submodule], [FilePath]))
+listSubmodules nesting dir = do
+  r <- try (readProcessWithExitCode "git" (["-C", dir, "submodule", "status"] <> ["--recursive" | nesting == Nested]) "")
   pure $ case r of
     Left (e :: IOException) -> Left ("can't run git: " <> show e)
     Right (ExitFailure _, _, err) -> Left ("git submodule status failed in " <> dir <> ": " <> T.unpack (T.strip (T.pack err)))
