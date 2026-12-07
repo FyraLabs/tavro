@@ -1,5 +1,11 @@
 # changelog
 
+## 0.1.1.1 - 12/06/2026
+
+- `--cabal` finds the licenses of packages from a `source-repository-package`
+  in their checkout under the build directory, instead of saying they have no
+  license (and failing `--preamble`) when they aren't built yet
+
 ## 0.1.1.0 - 11/29/2026
 
 - `--no-nested` makes `--submodules` look only at the checkout's own

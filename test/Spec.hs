@@ -212,6 +212,32 @@ main = hspec $ do
       names (linkedUnits ["test:app-test"] plan) `shouldBe` Right ["app", "hspec"]
     it "says which components there are when one isn't" $
       linkedUnits ["exe:nope"] plan `shouldSatisfy` either ("exe:app" `isInfixOf'`) (const False)
+    describe "a source-repository-package" $ do
+      let repoUnit subdir =
+            either error id . eitherDecode $
+              "{\"type\":\"configured\",\"id\":\"dom-1.0-x\",\"pkg-name\":\"dom\",\"pkg-version\":\"1.0\",\"style\":\"global\","
+                <> "\"pkg-src\":{\"type\":\"source-repo\",\"source-repo\":{\"type\":\"git\",\"location\":\"https://example.com/dom\""
+                <> maybe "" (\d -> ",\"subdir\":\"" <> d <> "\"") subdir
+                <> "}}}"
+          withCheckouts dirs act = do
+            tmp <- getTemporaryDirectory
+            let src = tmp </> "tavro-test-src"
+            removePathForcibly src
+            forM_ dirs $ \(d, v) -> do
+              createDirectoryIfMissing True (src </> d)
+              BS.writeFile (src </> d </> "dom.cabal") (TE.encodeUtf8 ("name: dom\nversion: " <> v <> "\nlicense: BSD3\n"))
+            r <- act src
+            removePathForcibly src
+            pure r
+      it "reads its subdir from the plan" $
+        uSourceRepoDirs (repoUnit (Just "dom-core")) `shouldBe` Just ["dom-core"]
+      it "is found in its checkout under the build directory" $ do
+        us <- withCheckouts [("dom-abc" </> "dom-core", "1.0")] $ \src ->
+          map (fmap (drop (length src))) . map uSrcPath <$> locateSourceRepos src [repoUnit (Just "dom-core")]
+        us `shouldBe` [Just ("/dom-abc" </> "dom-core")]
+      it "isn't confused with a checkout of another version" $ do
+        us <- withCheckouts [("dom-old", "0.9")] $ \src -> map uSrcPath <$> locateSourceRepos src [repoUnit Nothing]
+        us `shouldBe` [Nothing]
     it "knows Cabal's old license names" $ do
       legacyLicense "BSD3" `shouldBe` Just "BSD-3-Clause"
       legacyLicense "GPL-3" `shouldBe` Just "GPL-3.0-only"

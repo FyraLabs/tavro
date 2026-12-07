@@ -15,6 +15,7 @@ module Tavro.Cabal
   ( Unit (..),
     Plan (..),
     readPlan,
+    locateSourceRepos,
     linkedUnits,
     Package (..),
     packagesOf,
@@ -33,14 +34,15 @@ where
 
 import Control.Exception (IOException, try)
 import Control.Monad (filterM, forM, mfilter)
-import Data.Aeson (FromJSON (..), Value, eitherDecodeStrict, withObject, (.!=), (.:), (.:?))
+import Data.Aeson (FromJSON (..), Object, Value, eitherDecodeStrict, withObject, (.!=), (.:), (.:?))
+import Data.Aeson.Types (Parser)
 import Data.ByteString qualified as BS
 import Data.ByteString.Lazy qualified as LBS
 import Data.Char (isSpace, toLower)
 import Data.Containers.ListUtils (nubOrd)
 import Data.List (intersect, isInfixOf, isPrefixOf, sort, sortOn)
 import Data.Map.Strict qualified as Map
-import Data.Maybe (catMaybes, fromMaybe, listToMaybe, mapMaybe)
+import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing, listToMaybe, mapMaybe)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
@@ -66,7 +68,10 @@ data Unit = Unit
     uDepends :: [Text],
     -- | for a whole package, each component's library dependencies
     uComponents :: [(Text, [Text])],
-    uSrcPath :: Maybe FilePath
+    uSrcPath :: Maybe FilePath,
+    -- | for a package from a source-repository-package, the subdirectories
+    -- of the repo it might be in, "" for its top
+    uSourceRepoDirs :: Maybe [FilePath]
   }
   deriving stock (Eq, Show)
 
@@ -83,7 +88,43 @@ instance FromJSON Unit where
       (,) name <$> withObject "component" (\c -> c .:? "depends" .!= []) v
     src <- o .:? "pkg-src"
     uSrcPath <- maybe (pure Nothing) (withObject "pkg-src" (.:? "path")) src
+    uSourceRepoDirs <- maybe (pure Nothing) (withObject "pkg-src" sourceRepoDirs) src
     pure Unit {uInProject = style == Just ("local" :: Text), ..}
+
+-- | cabal's plan.json says a source-repository-package's subdir, but not
+-- where it checked the repo out
+sourceRepoDirs :: Object -> Parser (Maybe [FilePath])
+sourceRepoDirs src = do
+  kind <- src .:? "type"
+  if kind /= Just ("source-repo" :: Text)
+    then pure Nothing
+    else do
+      repo <- src .:? "source-repo"
+      subdir <- maybe (pure Nothing) (.:? "subdir") repo
+      pure (Just (maybe [""] words subdir))
+
+-- | cabal checks each source-repository-package out somewhere under
+-- <builddir>/src, in a directory named after the repo and a hash of it.
+-- the hash isn't worth recomputing, so this looks for the checkout with
+-- the unit's .cabal file and version instead
+locateSourceRepos :: FilePath -> [Unit] -> IO [Unit]
+locateSourceRepos srcDir units = do
+  listed <- try (listDirectory srcDir)
+  checkouts <- case listed of
+    Left (_ :: IOException) -> pure []
+    Right names -> filterM doesDirectoryExist (map (srcDir </>) (sort names))
+  forM units $ \u -> case uSourceRepoDirs u of
+    Just subdirs | Nothing <- uSrcPath u -> do
+      found <- filterM (holds u) [c </> d | c <- checkouts, d <- subdirs]
+      pure u {uSrcPath = listToMaybe found}
+    _ -> pure u
+  where
+    holds u dir = do
+      let cabal = dir </> T.unpack (uName u) <> ".cabal"
+      exists <- doesFileExist cabal
+      if exists
+        then (== Just (uVersion u)) . cabalField "version" <$> readText cabal
+        else pure False
 
 data Plan = Plan
   { planCompiler :: Text,
@@ -263,14 +304,14 @@ gatherLicenses :: Toolchain -> [Package] -> IO [PackageLicense]
 gatherLicenses tc ps = do
   found <- mapM installed ps
   -- whatever isn't built yet is looked up in the index, in one pass
-  let unbuilt = [p | (p, Nothing) <- zip ps found, not (pInProject p)]
+  let unbuilt = [p | (p, Nothing) <- zip ps found, not (pInProject p), isNothing (pSrcPath p)]
   fromIndex <- case tIndex tc of
     Just index | not (null unbuilt) -> indexLicenses index (Set.fromList [(pName p, pVersion p) | p <- unbuilt])
     _ -> pure Map.empty
   forM (zip ps found) $ \case
     (_, Just pl) -> pure pl
     (p, Nothing)
-      | pInProject p -> localLicense p
+      | pInProject p || isJust (pSrcPath p) -> localLicense p
       | otherwise -> pure (PackageLicense p (Map.lookup (pName p, pVersion p) fromIndex) [])
   where
     installed p
@@ -326,7 +367,8 @@ indexLicenses index wanted = do
         field off len = decodeLenient (LBS.toStrict (LBS.takeWhile (/= 0) (LBS.take len (LBS.drop off header))))
     octal = LBS.foldl' (\n c -> if c >= 48 && c <= 55 then n * 8 + fromIntegral (c - 48) else n) 0
 
--- | a package of the project: its .cabal file's license field, and the
+-- | a package of the project, or one checked out from a
+-- source-repository-package: its .cabal file's license field, and the
 -- license files at its top
 localLicense :: Package -> IO PackageLicense
 localLicense p = do
@@ -339,13 +381,17 @@ localLicense p = do
   pure (PackageLicense p declared files)
 
 licenseField :: Text -> Maybe Text
-licenseField t =
+licenseField = cabalField "license"
+
+-- | a top-level field of a .cabal file, by its lowercase name
+cabalField :: Text -> Text -> Maybe Text
+cabalField name t =
   listToMaybe
     [ T.strip (T.drop 1 v)
     | l <- T.lines t,
       not (startsWithSpace l),
       let (k, v) = T.breakOn ":" l,
-      T.toLower (T.strip k) == "license",
+      T.toLower (T.strip k) == name,
       not (T.null v)
     ]
 

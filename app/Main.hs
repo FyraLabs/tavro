@@ -315,7 +315,7 @@ projectLicenses tool opts ll fmt CabalOpts {..} dir = do
   (packages, toolchain) <- case tool of
     CabalTool -> do
       plan <- readPlan (dir </> coBuilddir </> "cache" </> "plan.json") >>= either usageError pure
-      units <- either usageError pure (linkedUnits coComponents plan)
+      units <- either usageError pure (linkedUnits coComponents plan) >>= locateSourceRepos (dir </> coBuilddir </> "src")
       toolchain <- findToolchain coPackageDbs plan
       pure (packagesOf units, toolchain)
     StackTool -> do
