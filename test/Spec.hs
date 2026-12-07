@@ -1,10 +1,15 @@
 module Main (main) where
 
+import Codec.Archive.Tar qualified as Tar
+import Codec.Archive.Tar.Entry qualified as TarEntry
+import Codec.Archive.Tar.Index qualified as TarIndex
 import Control.Monad (filterM, forM_)
 import Data.Aeson (eitherDecode)
 import Data.ByteString qualified as BS
 import Data.ByteString.Lazy.Char8 qualified as LBS8
 import Data.IntSet qualified as IS
+import Data.Map.Strict qualified as Map
+import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding qualified as TE
@@ -212,6 +217,40 @@ main = hspec $ do
       names (linkedUnits ["test:app-test"] plan) `shouldBe` Right ["app", "hspec"]
     it "says which components there are when one isn't" $
       linkedUnits ["exe:nope"] plan `shouldSatisfy` either ("exe:app" `isInfixOf'`) (const False)
+    describe "Hackage's index" $ do
+      let cabalEntry n v license =
+            either error id $ do
+              path <- TarEntry.toTarPath False (n <> "/" <> v <> "/" <> n <> ".cabal")
+              pure (TarEntry.fileEntry path (LBS8.pack ("name: " <> n <> "\nversion: " <> v <> "\nlicense: " <> license <> "\n")))
+          entries =
+            [ cabalEntry "a" "1.0" "MIT",
+              cabalEntry "b" "2.0" "BSD3",
+              cabalEntry "a" "1.1" "ISC",
+              cabalEntry "b" "2.0" "Apache-2.0"
+            ]
+          wanted = Set.fromList [("a", "1.1"), ("b", "2.0"), ("missing", "1.0")]
+          expected = Map.fromList [(("a", "1.1"), "ISC"), (("b", "2.0"), "Apache-2.0")]
+          withIndex idx act = do
+            tmp <- getTemporaryDirectory
+            let dir = tmp </> "tavro-test-index"
+                index = dir </> "01-index.tar"
+            removePathForcibly dir
+            createDirectoryIfMissing True dir
+            LBS8.writeFile index (Tar.write entries)
+            forM_ idx (BS.writeFile (index <> ".idx"))
+            r <- act index
+            removePathForcibly dir
+            pure r
+          builtIndex = TarIndex.serialise (either (error . show) id (TarIndex.build (Tar.read (Tar.write entries))))
+      it "reads the .cabal files by scanning the tar" $
+        withIndex Nothing (`indexLicenses` wanted) `shouldReturn` expected
+      it "reads the same through the tar's .idx" $
+        withIndex (Just builtIndex) (`indexLicenses` wanted) `shouldReturn` expected
+      it "scans anyway when the .idx is from another tar" $ do
+        let other = TarIndex.serialise (either (error . show) id (TarIndex.build (Tar.read (Tar.write (reverse entries)))))
+        withIndex (Just other) (`indexLicenses` wanted) `shouldReturn` expected
+      it "scans anyway when the .idx is garbage" $
+        withIndex (Just "not an index") (`indexLicenses` wanted) `shouldReturn` expected
     describe "a source-repository-package" $ do
       let repoUnit subdir =
             either error id . eitherDecode $

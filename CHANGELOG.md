@@ -5,6 +5,10 @@
 - `--cabal` finds the licenses of packages from a `source-repository-package`
   in their checkout under the build directory, instead of saying they have no
   license (and failing `--preamble`) when they aren't built yet
+- `--cabal` reads unbuilt packages' `.cabal` files through the
+  `01-index.tar.idx` cabal keeps next to Hackage's index, instead of reading
+  the whole gigabyte tar every time. it still scans the tar when the `.idx`
+  is missing or doesn't match
 
 ## 0.1.1.0 - 11/29/2026
 

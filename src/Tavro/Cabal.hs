@@ -22,6 +22,7 @@ module Tavro.Cabal
     Toolchain (..),
     findToolchain,
     gatherLicenses,
+    indexLicenses,
     PackageLicense (..),
     Verdict (..),
     judge,
@@ -32,7 +33,9 @@ module Tavro.Cabal
   )
 where
 
-import Control.Exception (IOException, try)
+import Codec.Archive.Tar qualified as Tar
+import Codec.Archive.Tar.Index qualified as TarIndex
+import Control.Exception (IOException, SomeException, evaluate, try)
 import Control.Monad (filterM, forM, mfilter)
 import Data.Aeson (FromJSON (..), Object, Value, eitherDecodeStrict, withObject, (.!=), (.:), (.:?))
 import Data.Aeson.Types (Parser)
@@ -50,6 +53,7 @@ import System.Directory (doesDirectoryExist, doesFileExist, getHomeDirectory, li
 import System.Environment (lookupEnv)
 import System.Exit (ExitCode (..))
 import System.FilePath (takeDirectory, takeExtension, takeFileName, (</>))
+import System.IO (IOMode (..), withFile)
 import System.Process (readProcessWithExitCode)
 import Tavro.Spdx (Declared (..), FromText (..), Ids, describeGroups, expressionIds, fromFiles, readDeclared)
 import Tavro.Text (decodeLenient)
@@ -336,10 +340,44 @@ gatherLicenses tc ps = do
               pure (Just (PackageLicense p (lookup "license" fields) files))
 
 -- | the license fields of some packages' .cabal files, from Hackage's
--- 01-index.tar. it's a plain tar of <name>/<version>/<name>.cabal entries,
--- with a revised .cabal file added again later, so the last one wins
+-- 01-index.tar. reading all of it is a gigabyte, so this jumps straight to
+-- each .cabal file with the 01-index.tar.idx cabal keeps next to it, and
+-- only scans the whole tar when that doesn't work out
 indexLicenses :: FilePath -> Set.Set (Text, Text) -> IO (Map.Map (Text, Text) Text)
 indexLicenses index wanted = do
+  fast <- indexLicensesSeeking index wanted
+  maybe (indexLicensesScanning index wanted) pure fast
+
+-- | Nothing when the .idx is missing, unreadable, or doesn't line up with
+-- the tar, like when cabal update rewrote one and not the other yet
+indexLicensesSeeking :: FilePath -> Set.Set (Text, Text) -> IO (Maybe (Map.Map (Text, Text) Text))
+indexLicensesSeeking index wanted = do
+  idx <- try (BS.readFile (index <> ".idx"))
+  case idx of
+    Left (_ :: IOException) -> pure Nothing
+    Right bytes -> case TarIndex.deserialise bytes of
+      Nothing -> pure Nothing
+      Just (tarIndex, _) -> do
+        r <- try . withFile index ReadMode $ \h -> forM (Set.toList wanted) $ \(n, v) -> do
+          let path = T.unpack n <> "/" <> T.unpack v <> "/" <> T.unpack n <> ".cabal"
+          case TarIndex.lookup tarIndex path of
+            Just (TarIndex.TarFileEntry offset) -> do
+              entry <- TarIndex.hReadEntry h offset
+              case Tar.entryContent entry of
+                Tar.NormalFile body _
+                  | Tar.entryPath entry == path -> do
+                      license <- evaluate (licenseField (decodeLenient (LBS.toStrict body)))
+                      pure (Just (fmap ((n, v),) license))
+                _ -> pure Nothing
+            _ -> pure (Just Nothing)
+        pure $ case r of
+          Left (_ :: SomeException) -> Nothing
+          Right found -> Map.fromList . catMaybes <$> sequence found
+
+-- | 01-index.tar is a plain tar of <name>/<version>/<name>.cabal entries,
+-- with a revised .cabal file added again later, so the last one wins
+indexLicensesScanning :: FilePath -> Set.Set (Text, Text) -> IO (Map.Map (Text, Text) Text)
+indexLicensesScanning index wanted = do
   r <- try (LBS.readFile index)
   pure $ case r of
     Left (_ :: IOException) -> Map.empty
