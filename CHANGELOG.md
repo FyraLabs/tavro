@@ -1,5 +1,9 @@
 # changelog
 
+## 0.1.1.2 - 12/08/2026
+
+- fix aarch64 memory order bug
+
 ## 0.1.1.1 - 12/06/2026
 
 - `--cabal` finds the licenses of packages from a `source-repository-package`
