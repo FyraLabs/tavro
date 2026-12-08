@@ -55,8 +55,16 @@ jobs:
           ormolu --mode check --check-idempotence "${files[@]}"
 
   build:
-    name: build and test
-    runs-on: ubuntu-latest
+    name: build and test (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
     container:
       image: ghcr.io/terrapkg/builder:f45
     steps:
@@ -80,8 +88,8 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.local/state/cabal/store
-          key: hackage-${{ steps.plan.outputs.plan }}
-          restore-keys: hackage-
+          key: hackage-${{ matrix.arch }}-${{ steps.plan.outputs.plan }}
+          restore-keys: hackage-${{ matrix.arch }}-
 
       - name: Build dependencies
         run: cabal build all --enable-tests --only-dependencies
@@ -97,6 +105,14 @@ jobs:
         run: |
           cabal build all --enable-tests
           cabal test all --test-show-details=failures
+
+      # the threaded runtime has crashed here on aarch64 before, and races
+      # don't always show up on the first try
+      - name: Read its own dependencies' licenses
+        run: |
+          for i in $(seq 20); do
+            cabal run -v0 tavro -- --cabal . > /dev/null
+          done
 
       - name: Check the package
         run: cabal check
