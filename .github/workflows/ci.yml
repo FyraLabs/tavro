@@ -108,7 +108,7 @@ jobs:
 
       # the threaded runtime has crashed here on aarch64 before, and races
       # don't always show up on the first try
-      - name: Read its own dependencies' licenses
+      - name: Read tavro's dependencies' licenses
         run: |
           for i in $(seq 20); do
             cabal run -v0 tavro -- --cabal . > /dev/null
